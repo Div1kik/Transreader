@@ -26,11 +26,13 @@ class BookParser {
   static Future<ParsedBookBundle> parse({
     required Uint8List bytes,
     required String fileName,
+    String? bookId,
     void Function(String status)? onProgress,
   }) {
     return parseFromBytes(
       bytes: bytes,
       fileName: fileName,
+      bookId: bookId,
       onProgress: onProgress,
     );
   }
@@ -38,30 +40,34 @@ class BookParser {
   static Future<ParsedBookBundle> parseFromBytes({
     required Uint8List bytes,
     required String fileName,
+    String? bookId,
     void Function(String status)? onProgress,
   }) async {
     final lowerName = fileName.toLowerCase();
-    final bookId = DateTime.now().microsecondsSinceEpoch.toString();
+    final resolvedBookId = (bookId != null && bookId.trim().isNotEmpty)
+        ? bookId.trim()
+        : DateTime.now().microsecondsSinceEpoch.toString();
 
     if (lowerName.endsWith('.pdf')) {
-      return _parsePdf(bytes, fileName, bookId, onProgress: onProgress);
+      return _parsePdf(bytes, fileName, resolvedBookId, onProgress: onProgress);
     }
 
     if (lowerName.endsWith('.epub')) {
-      return _parseEpub(bytes, fileName, bookId);
+      return _parseEpub(bytes, fileName, resolvedBookId);
     }
 
     final rawString = _decodeBytesSmart(bytes);
 
     if (lowerName.endsWith('.fb2') || rawString.contains('<FictionBook')) {
-      return _parseFb2(rawString, fileName, bookId);
+      return _parseFb2(rawString, fileName, resolvedBookId);
     } else {
-      return _parseTxt(rawString, fileName, bookId);
+      return _parseTxt(rawString, fileName, resolvedBookId);
     }
   }
 
   static Future<ParsedBookBundle> parseFile(
     String filePath, {
+    String? bookId,
     void Function(String status)? onProgress,
   }) async {
     final file = File(filePath);
@@ -70,6 +76,7 @@ class BookParser {
     return parseFromBytes(
       bytes: bytes,
       fileName: fileName,
+      bookId: bookId,
       onProgress: onProgress,
     );
   }
