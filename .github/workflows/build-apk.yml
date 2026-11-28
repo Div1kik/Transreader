@@ -31,12 +31,19 @@ jobs:
 
       - name: Configure Android NDK 27
         run: |
-          GRADLE_FILE="android/app/build.gradle"
-          if [ -f "$GRADLE_FILE" ]; then
-            if grep -q "ndkVersion" "$GRADLE_FILE"; then
-              sed -i 's/ndkVersion .*/ndkVersion "27.0.12077973"/g' "$GRADLE_FILE"
+          KTS_FILE="android/app/build.gradle.kts"
+          GROOVY_FILE="android/app/build.gradle"
+          if [ -f "$KTS_FILE" ]; then
+            if grep -q "ndkVersion" "$KTS_FILE"; then
+              sed -i 's/ndkVersion.*/ndkVersion = "27.0.12077973"/g' "$KTS_FILE"
             else
-              sed -i 's/compileSdkVersion.*/&\n    ndkVersion "27.0.12077973"/' "$GRADLE_FILE"
+              sed -i 's/compileSdk.*/&\n    ndkVersion = "27.0.12077973"/' "$KTS_FILE"
+            fi
+          elif [ -f "$GROOVY_FILE" ]; then
+            if grep -q "ndkVersion" "$GROOVY_FILE"; then
+              sed -i 's/ndkVersion.*/ndkVersion "27.0.12077973"/g' "$GROOVY_FILE"
+            else
+              sed -i 's/compileSdkVersion.*/&\n    ndkVersion "27.0.12077973"/' "$GROOVY_FILE"
             fi
           fi
 
