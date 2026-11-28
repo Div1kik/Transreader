@@ -85,6 +85,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
 
   bool _loading = true;
   bool _importing = false;
+  String? _importStatusText;
 
   @override
   void initState() {
@@ -183,17 +184,23 @@ class _LibraryScreenState extends State<LibraryScreen> {
 
       final file = result.files.first;
       final lowerName = file.name.toLowerCase();
-      if (!lowerName.endsWith('.txt') && !lowerName.endsWith('.fb2')) {
+      if (!lowerName.endsWith('.txt') &&
+          !lowerName.endsWith('.fb2') &&
+          !lowerName.endsWith('.epub') &&
+          !lowerName.endsWith('.pdf')) {
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Выберите файл формата .txt или .fb2'),
+            content: Text('Выберите файл формата .pdf, .epub, .fb2 или .txt'),
           ),
         );
         return;
       }
 
-      setState(() => _importing = true);
+      setState(() {
+        _importing = true;
+        _importStatusText = 'Чтение файла...';
+      });
       final bytes = file.bytes ??
           (file.path != null ? await File(file.path!).readAsBytes() : null);
 
@@ -201,13 +208,21 @@ class _LibraryScreenState extends State<LibraryScreen> {
         throw Exception('Не удалось прочитать файл книги');
       }
 
-      final rawContent = _decodeFileBytes(bytes);
+      final isBinaryBook =
+          lowerName.endsWith('.epub') || lowerName.endsWith('.pdf');
+      final rawContent = isBinaryBook ? null : _decodeFileBytes(bytes);
       final bookId = DateTime.now().millisecondsSinceEpoch.toString();
 
-      final parsed = BookParser.parse(
+      final parsed = await BookParser.parse(
+        bytes: bytes,
         bookId: bookId,
         fileName: file.name,
         rawContent: rawContent,
+        onProgress: (status) {
+          if (mounted) {
+            setState(() => _importStatusText = status);
+          }
+        },
       );
 
       await BookDatabase.instance.insertBookWithChapters(
@@ -223,7 +238,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
       );
     } finally {
       if (mounted) {
-        setState(() => _importing = false);
+        setState(() {
+          _importing = false;
+          _importStatusText = null;
+        });
       }
     }
   }
@@ -414,7 +432,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
         initialData: _queueController.currentProgress,
         builder: (context, snapshot) {
           final p = snapshot.data ?? const TranslationProgress();
-          final hasActiveBanner = p.isRunning ||
+          final hasActiveBanner = (_importing && _importStatusText != null) ||
+              p.isRunning ||
               p.isPausedOffline ||
               p.rateLimitWaitSeconds > 0 ||
               p.errorMessage != null;
@@ -438,13 +457,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   ),
                   child: Row(
                     children: [
-                      if (p.errorMessage != null)
-                        const Icon(
-                          Icons.error_outline,
-                          color: Colors.redAccent,
-                          size: 18,
-                        )
-                      else
+                      if (_importing && _importStatusText != null) ...[
                         SizedBox(
                           width: 16,
                           height: 16,
@@ -453,31 +466,60 @@ class _LibraryScreenState extends State<LibraryScreen> {
                             color: accent,
                           ),
                         ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          p.errorMessage != null
-                              ? 'Ошибка перевода «${p.activeBookTitle}»: ${p.errorMessage}'
-                              : p.isPausedOffline
-                                  ? 'Нет сети — перевод «${p.activeBookTitle}» на паузе...'
-                                  : p.rateLimitWaitSeconds > 0
-                                      ? 'Фоновый перевод «${p.activeBookTitle}»: ждём квоту ${p.rateLimitWaitSeconds} сек...'
-                                      : 'Скачивается «${p.activeBookTitle}» — гл. ${p.currentChapter}/${p.totalChaptersInJob} (${p.translatedParagraphsInChapter}/${p.totalParagraphsInChapter})',
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: p.errorMessage != null
-                                ? Colors.redAccent
-                                : const Color(0xFFF3ECE4),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            _importStatusText!,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: Color(0xFFF3ECE4),
+                            ),
                           ),
                         ),
-                      ),
-                      if (p.isRunning || p.rateLimitWaitSeconds > 0)
-                        TextButton(
-                          onPressed: _queueController.stop,
-                          child: const Text('Стоп'),
+                      ] else ...[
+                        if (p.errorMessage != null)
+                          const Icon(
+                            Icons.error_outline,
+                            color: Colors.redAccent,
+                            size: 18,
+                          )
+                        else
+                          SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: accent,
+                            ),
+                          ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            p.errorMessage != null
+                                ? 'Ошибка перевода «${p.activeBookTitle}»: ${p.errorMessage}'
+                                : p.isPausedOffline
+                                    ? 'Нет сети — перевод «${p.activeBookTitle}» на паузе...'
+                                    : p.rateLimitWaitSeconds > 0
+                                        ? 'Фоновый перевод «${p.activeBookTitle}»: ждём квоту ${p.rateLimitWaitSeconds} сек...'
+                                        : 'Скачивается «${p.activeBookTitle}» — гл. ${p.currentChapter}/${p.totalChaptersInJob} (${p.translatedParagraphsInChapter}/${p.totalParagraphsInChapter})',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: p.errorMessage != null
+                                  ? Colors.redAccent
+                                  : const Color(0xFFF3ECE4),
+                            ),
+                          ),
                         ),
+                        if (p.isRunning || p.rateLimitWaitSeconds > 0)
+                          TextButton(
+                            onPressed: _queueController.stop,
+                            child: const Text('Стоп'),
+                          ),
+                      ],
                     ],
                   ),
                 ),
@@ -519,7 +561,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
               ),
               const SizedBox(height: 6),
               const Text(
-                'Нажмите «Добавить книгу», чтобы открыть файл .txt или .fb2',
+                'Нажмите «Добавить книгу», чтобы открыть файл .pdf, .epub, .fb2 или .txt',
                 textAlign: TextAlign.center,
                 style: TextStyle(color: Color(0xFFA89E93)),
               ),
