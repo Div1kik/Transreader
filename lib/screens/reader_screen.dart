@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import '../db/book_database.dart';
+import '../main.dart';
 import '../models/book_models.dart';
 import '../models/reader_theme_settings.dart';
 import '../services/offline_translator_service.dart';
@@ -49,7 +50,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
   bool _mlKitModelReady = true;
   bool _downloadingDictInReader = false;
 
-  // Затемнение экрана (регулируется свайпом по левому краю)
+  // Затемнение экрана (регулируется свайпом по левому краю для всего экрана)
   double _dimOverlay = 0.0;
   bool _showBrightnessHud = false;
   Timer? _brightnessHudTimer;
@@ -177,6 +178,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
       targetLanguage: _settings.targetLanguage,
     );
     await _refreshBookmarks();
+    GlobalScreenOverlayController.instance.blueLightFilter.value =
+        savedAppearance.blueLightFilter;
     if (mounted) {
       setState(() {
         _appearance = savedAppearance;
@@ -222,7 +225,9 @@ class _ReaderScreenState extends State<ReaderScreen> {
         chapterIndex: _currentChapterIndex,
         chapterTitle: chapterTitle,
         pageIndex: _currentPageInChapter,
-        quoteText: preview.length > 110 ? '${preview.substring(0, 110)}...' : preview,
+        quoteText: preview.length > 110
+            ? '${preview.substring(0, 110)}...'
+            : preview,
         noteText: 'Закладка (стр. ${_currentPageInChapter + 1})',
         colorHex: 0xFFD98A3C,
         createdAt: DateTime.now().millisecondsSinceEpoch,
@@ -273,8 +278,10 @@ class _ReaderScreenState extends State<ReaderScreen> {
   }
 
   void _handleBrightnessDelta(double delta) {
+    final nextDim = (_dimOverlay - delta * 0.85).clamp(0.0, 0.72);
+    GlobalScreenOverlayController.instance.dimOverlay.value = nextDim;
     setState(() {
-      _dimOverlay = (_dimOverlay - delta * 0.85).clamp(0.0, 0.72);
+      _dimOverlay = nextDim;
       _showBrightnessHud = true;
     });
     _brightnessHudTimer?.cancel();
@@ -348,6 +355,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
   }
 
   void _updateAppearance(ReaderAppearance next) {
+    GlobalScreenOverlayController.instance.blueLightFilter.value =
+        next.blueLightFilter;
     setState(() => _appearance = next);
     next.save();
   }
@@ -691,7 +700,6 @@ class _ReaderScreenState extends State<ReaderScreen> {
     );
   }
 
-  /// Полноценная шторка оглавления, ползунка по всей книге и закладок/цитат
   void _openTocAndBookmarksSheet() {
     final palette = ReaderPalette.of(_appearance.colorTheme);
     double sliderChapter = _currentChapterIndex.toDouble();
@@ -902,7 +910,6 @@ class _ReaderScreenState extends State<ReaderScreen> {
     );
   }
 
-  /// Полнотекстовый поиск по всей книге
   void _openSearchSheet() {
     final palette = ReaderPalette.of(_appearance.colorTheme);
     final searchCtrl = TextEditingController();
@@ -1096,7 +1103,6 @@ class _ReaderScreenState extends State<ReaderScreen> {
                       ),
                     ),
                     const SizedBox(height: 14),
-
                     Text(
                       'Движок перевода',
                       style: TextStyle(
@@ -1132,7 +1138,6 @@ class _ReaderScreenState extends State<ReaderScreen> {
                       ],
                     ),
                     const SizedBox(height: 14),
-
                     Text(
                       'Отображение текста',
                       style: TextStyle(
@@ -1185,7 +1190,6 @@ class _ReaderScreenState extends State<ReaderScreen> {
                       ],
                     ),
                     const SizedBox(height: 14),
-
                     Text(
                       'Гарнитура шрифта',
                       style: TextStyle(
@@ -1238,7 +1242,6 @@ class _ReaderScreenState extends State<ReaderScreen> {
                       ],
                     ),
                     const SizedBox(height: 14),
-
                     Text(
                       'Цветовая схема',
                       style: TextStyle(
@@ -1300,7 +1303,6 @@ class _ReaderScreenState extends State<ReaderScreen> {
                       }).toList(),
                     ),
                     const SizedBox(height: 14),
-
                     Text(
                       'Режим листания',
                       style: TextStyle(
@@ -1353,7 +1355,6 @@ class _ReaderScreenState extends State<ReaderScreen> {
                       ],
                     ),
                     const SizedBox(height: 14),
-
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
@@ -1402,7 +1403,6 @@ class _ReaderScreenState extends State<ReaderScreen> {
                         ),
                       ],
                     ),
-
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
@@ -1449,7 +1449,6 @@ class _ReaderScreenState extends State<ReaderScreen> {
                         ),
                       ],
                     ),
-
                     SwitchListTile(
                       dense: true,
                       contentPadding: EdgeInsets.zero,
@@ -1820,8 +1819,20 @@ class _ReaderScreenState extends State<ReaderScreen> {
     );
   }
 
+  int _estimateChapterMinutes() {
+    int words = 0;
+    for (final p in _paragraphs) {
+      final t = _appearance.isOriginalOnly
+          ? p.sourceText
+          : (p.translatedText ?? p.sourceText);
+      words += t.split(RegExp(r'\s+')).length;
+    }
+    return (words / 190).ceil().clamp(1, 999);
+  }
+
   @override
   void dispose() {
+    GlobalScreenOverlayController.instance.dimOverlay.value = 0.0;
     _brightnessHudTimer?.cancel();
     _saveProgressDebounce?.cancel();
     _persistReadingProgressNow();
@@ -2301,24 +2312,6 @@ class _ReaderScreenState extends State<ReaderScreen> {
                   ),
                 ],
               ),
-
-              // Фильтр синего света (тёплый янтарный ночной фильтр поверх страницы)
-              if (_appearance.blueLightFilter > 0.01)
-                IgnorePointer(
-                  child: Container(
-                    color: const Color(0xFFFF8F00)
-                        .withOpacity(_appearance.blueLightFilter),
-                  ),
-                ),
-
-              // Свайп-затемнение экрана по левому краю
-              if (_dimOverlay > 0.01)
-                IgnorePointer(
-                  child: Container(
-                    color: Colors.black.withOpacity(_dimOverlay),
-                  ),
-                ),
-
               if (_showBrightnessHud)
                 Center(
                   child: IgnorePointer(
@@ -2373,6 +2366,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
     }
 
     final fontFam = _appearance.flutterFontFamily;
+    final chapterMins = _estimateChapterMinutes();
 
     return SelectionArea(
       onSelectionChanged: (SelectedContent? content) {
@@ -2424,15 +2418,28 @@ class _ReaderScreenState extends State<ReaderScreen> {
           if (index == 0) {
             return Padding(
               padding: const EdgeInsets.only(bottom: 18),
-              child: Text(
-                currentChapterTitle,
-                style: TextStyle(
-                  fontFamily: fontFam,
-                  fontSize: _appearance.fontSize + 5,
-                  fontWeight: FontWeight.bold,
-                  height: 1.3,
-                  color: palette.text,
-                ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    currentChapterTitle,
+                    style: TextStyle(
+                      fontFamily: fontFam,
+                      fontSize: _appearance.fontSize + 5,
+                      fontWeight: FontWeight.bold,
+                      height: 1.3,
+                      color: palette.text,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '~$chapterMins мин чтения в главе',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: palette.secondaryText,
+                    ),
+                  ),
+                ],
               ),
             );
           }
