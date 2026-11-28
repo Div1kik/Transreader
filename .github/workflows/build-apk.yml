@@ -29,15 +29,27 @@ jobs:
       - name: Create Android platform files
         run: flutter create . --platforms=android
 
-      - name: Configure Android NDK 27
+      - name: Configure Android NDK 27 and R8 rules
         run: |
+          cat << 'EOF' > android/app/proguard-rules.pro
+          -keep class com.google.mlkit.** { *; }
+          -dontwarn com.google.mlkit.vision.text.chinese.**
+          -dontwarn com.google.mlkit.vision.text.japanese.**
+          -dontwarn com.google.mlkit.vision.text.korean.**
+          -dontwarn com.google.mlkit.vision.text.devanagari.**
+          EOF
+
           KTS_FILE="android/app/build.gradle.kts"
           GROOVY_FILE="android/app/build.gradle"
+
           if [ -f "$KTS_FILE" ]; then
             if grep -q "ndkVersion" "$KTS_FILE"; then
               sed -i 's/ndkVersion.*/ndkVersion = "27.0.12077973"/g' "$KTS_FILE"
             else
               sed -i 's/compileSdk.*/&\n    ndkVersion = "27.0.12077973"/' "$KTS_FILE"
+            fi
+            if ! grep -q "proguard-rules.pro" "$KTS_FILE"; then
+              sed -i 's/buildTypes {/buildTypes {\n        release {\n            proguardFiles(\n                getDefaultProguardFile("proguard-android-optimize.txt"),\n                "proguard-rules.pro"\n            )\n        }/' "$KTS_FILE"
             fi
           elif [ -f "$GROOVY_FILE" ]; then
             if grep -q "ndkVersion" "$GROOVY_FILE"; then
