@@ -29,6 +29,17 @@ jobs:
       - name: Create Android platform files
         run: flutter create . --platforms=android
 
+      - name: Configure Android NDK 27
+        run: |
+          GRADLE_FILE="android/app/build.gradle"
+          if [ -f "$GRADLE_FILE" ]; then
+            if grep -q "ndkVersion" "$GRADLE_FILE"; then
+              sed -i 's/ndkVersion .*/ndkVersion "27.0.12077973"/g' "$GRADLE_FILE"
+            else
+              sed -i 's/compileSdkVersion.*/&\n    ndkVersion "27.0.12077973"/' "$GRADLE_FILE"
+            fi
+          fi
+
       - name: Install dependencies
         run: flutter pub get
 
