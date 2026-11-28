@@ -24,23 +24,26 @@ class ParsedBookBundle {
 
 class BookParser {
   static Future<ParsedBookBundle> parse({
-    required Uint8List bytes,
+    Uint8List? bytes,
     required String fileName,
     String? bookId,
+    String? rawContent,
     void Function(String status)? onProgress,
   }) {
     return parseFromBytes(
       bytes: bytes,
       fileName: fileName,
       bookId: bookId,
+      rawContent: rawContent,
       onProgress: onProgress,
     );
   }
 
   static Future<ParsedBookBundle> parseFromBytes({
-    required Uint8List bytes,
+    Uint8List? bytes,
     required String fileName,
     String? bookId,
+    String? rawContent,
     void Function(String status)? onProgress,
   }) async {
     final lowerName = fileName.toLowerCase();
@@ -48,15 +51,26 @@ class BookParser {
         ? bookId.trim()
         : DateTime.now().microsecondsSinceEpoch.toString();
 
+    final Uint8List effectiveBytes = (bytes != null && bytes.isNotEmpty)
+        ? bytes
+        : Uint8List.fromList(utf8.encode(rawContent ?? ''));
+
     if (lowerName.endsWith('.pdf')) {
-      return _parsePdf(bytes, fileName, resolvedBookId, onProgress: onProgress);
+      return _parsePdf(
+        effectiveBytes,
+        fileName,
+        resolvedBookId,
+        onProgress: onProgress,
+      );
     }
 
     if (lowerName.endsWith('.epub')) {
-      return _parseEpub(bytes, fileName, resolvedBookId);
+      return _parseEpub(effectiveBytes, fileName, resolvedBookId);
     }
 
-    final rawString = _decodeBytesSmart(bytes);
+    final rawString = (rawContent != null && rawContent.isNotEmpty)
+        ? rawContent
+        : _decodeBytesSmart(effectiveBytes);
 
     if (lowerName.endsWith('.fb2') || rawString.contains('<FictionBook')) {
       return _parseFb2(rawString, fileName, resolvedBookId);
