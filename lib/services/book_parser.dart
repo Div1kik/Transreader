@@ -23,6 +23,18 @@ class ParsedBookBundle {
 }
 
 class BookParser {
+  static Future<ParsedBookBundle> parse({
+    required Uint8List bytes,
+    required String fileName,
+    void Function(String status)? onProgress,
+  }) {
+    return parseFromBytes(
+      bytes: bytes,
+      fileName: fileName,
+      onProgress: onProgress,
+    );
+  }
+
   static Future<ParsedBookBundle> parseFromBytes({
     required Uint8List bytes,
     required String fileName,
@@ -62,10 +74,6 @@ class BookParser {
     );
   }
 
-  /// Гибридный парсер PDF:
-  /// 1) Пытается извлечь встроенный цифровой текст со страницы
-  /// 2) Если страница является сканом/картинкой — рендерит её и прогоняет через офлайн ML Kit OCR
-  /// 3) Первую страницу сохраняет как обложку документа
   static Future<ParsedBookBundle> _parsePdf(
     Uint8List bytes,
     String fileName,
@@ -85,8 +93,9 @@ class BookParser {
     final PdfDocument syncDoc = PdfDocument(inputBytes: bytes);
     final int totalPages = syncDoc.pages.count;
 
-    if (syncDoc.documentInformation.author.trim().isNotEmpty) {
-      author = syncDoc.documentInformation.author.trim();
+    final rawAuthor = syncDoc.documentInformation.author;
+    if (rawAuthor.trim().isNotEmpty) {
+      author = rawAuthor.trim();
     }
     final metaTitle = syncDoc.documentInformation.title.trim();
     final effectiveTitle = metaTitle.isNotEmpty ? metaTitle : cleanTitle;
@@ -100,7 +109,6 @@ class BookParser {
     try {
       renderDoc = await pdfx.PdfDocument.openData(bytes);
 
-      // Генерируем обложку из 1-й страницы PDF
       if (totalPages > 0) {
         try {
           final firstPage = await renderDoc.getPage(1);
@@ -134,7 +142,6 @@ class BookParser {
             pageRawText.replaceAll(RegExp(r'\s+'), '').length;
         bool usedOcr = false;
 
-        // Если цифрового текста на странице меньше 25 символов — страница отсканирована, запускаем OCR
         if (meaningfulChars < 25) {
           onProgress?.call(
             'OCR-транскрибация скана: стр. ${pageIdx + 1} из $totalPages...',
@@ -236,7 +243,6 @@ class BookParser {
     );
   }
 
-  /// Аккуратно склеивает разорванные переносами строки PDF обратно в связные абзацы
   static List<String> _splitPdfPageIntoParagraphs(String raw) {
     final cleaned = raw.replaceAll('\r\n', '\n').trim();
     if (cleaned.isEmpty) return const [];
@@ -260,7 +266,6 @@ class BookParser {
         } else {
           final prev = sb.toString();
           if (prev.endsWith('-') && prev.length > 2) {
-            // Склеиваем слово, перенесённое через дефис на новую строку
             final withoutHyphen = prev.substring(0, prev.length - 1);
             sb
               ..clear()
@@ -277,7 +282,6 @@ class BookParser {
       }
     }
 
-    // Если PDF не содержал двойных переносов, делим по строкам, оканчивающимся на точку
     if (result.length == 1 && result.first.length > 900) {
       final sentences = result.first.split(RegExp(r'(?<=[.!?])\s+'));
       final chunked = <String>[];
