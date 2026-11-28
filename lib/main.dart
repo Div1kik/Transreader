@@ -79,7 +79,8 @@ class TransReaderApp extends StatelessWidget {
           children: [
             if (child != null) child,
             ValueListenableBuilder<double>(
-              valueListenable: GlobalScreenOverlayController.instance.blueLightFilter,
+              valueListenable:
+                  GlobalScreenOverlayController.instance.blueLightFilter,
               builder: (context, filter, _) {
                 if (filter <= 0.005) return const SizedBox.shrink();
                 return IgnorePointer(
