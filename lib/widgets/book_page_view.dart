@@ -67,6 +67,7 @@ class _BookPageViewState extends State<BookPageView>
     with SingleTickerProviderStateMixin {
   List<BookPageSlice> _pages = [];
   int _currentPage = 0;
+  bool _pendingLastPage = false;
   Size? _lastSize;
   String? _lastLayoutSignature;
 
@@ -143,10 +144,20 @@ class _BookPageViewState extends State<BookPageView>
     'they': ['они'],
   };
 
+  void _applyInitialPage(int initialPage) {
+    if (initialPage < 0) {
+      _pendingLastPage = true;
+      _currentPage = 0;
+    } else {
+      _pendingLastPage = false;
+      _currentPage = initialPage;
+    }
+  }
+
   @override
   void initState() {
     super.initState();
-    _currentPage = widget.initialPage;
+    _applyInitialPage(widget.initialPage);
     _curlController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 360),
@@ -158,6 +169,37 @@ class _BookPageViewState extends State<BookPageView>
           _dragProgress = _curlController.value;
         });
       });
+  }
+
+  @override
+  void didUpdateWidget(covariant BookPageView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.chapterTitle != widget.chapterTitle ||
+        oldWidget.initialPage != widget.initialPage) {
+      _applyInitialPage(widget.initialPage);
+      if (_pages.isNotEmpty) {
+        _resolvePageAfterPagination();
+      }
+    }
+  }
+
+  void _resolvePageAfterPagination() {
+    if (_pages.isEmpty) {
+      _currentPage = 0;
+      _pendingLastPage = false;
+      return;
+    }
+    if (_pendingLastPage) {
+      _currentPage = _pages.length - 1;
+      _pendingLastPage = false;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) widget.onPageChanged?.call(_currentPage);
+      });
+    } else if (_currentPage >= _pages.length) {
+      _currentPage = (_pages.length - 1).clamp(0, _pages.length - 1);
+    } else if (_currentPage < 0) {
+      _currentPage = 0;
+    }
   }
 
   @override
@@ -1064,9 +1106,7 @@ class _BookPageViewState extends State<BookPageView>
           _lastLayoutSignature = signature;
           _lastSize = size;
           _pages = _paginate(constraints, textScaler);
-          if (_currentPage >= _pages.length) {
-            _currentPage = (_pages.length - 1).clamp(0, _pages.length);
-          }
+          _resolvePageAfterPagination();
         }
 
         final isCurl = widget.appearance.pageMode == ReaderPageMode.pageCurl;
@@ -1105,7 +1145,6 @@ class _BookPageViewState extends State<BookPageView>
           },
           child: GestureDetector(
             behavior: HitTestBehavior.translucent,
-            // Свайп вверх/вниз по левым 16% экрана плавно меняет яркость/фильтр экрана
             onVerticalDragUpdate: (details) {
               if (details.localPosition.dx < size.width * 0.16 &&
                   widget.onBrightnessDelta != null) {
