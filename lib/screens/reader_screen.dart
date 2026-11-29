@@ -37,6 +37,8 @@ class ReaderScreen extends StatefulWidget {
 }
 
 class _ReaderScreenState extends State<ReaderScreen> {
+  static const int _lastPageSentinel = -1;
+
   List<Chapter> _chapters = [];
   List<ParagraphItem> _paragraphs = [];
   List<BookBookmark> _bookmarks = [];
@@ -54,6 +56,12 @@ class _ReaderScreenState extends State<ReaderScreen> {
   double _dimOverlay = 0.0;
   bool _showBrightnessHud = false;
   Timer? _brightnessHudTimer;
+
+  // Автоскролл / автолистание
+  bool _autoScrollEnabled = false;
+  double _autoScrollSpeed = 1.0; // множитель скорости: 0.5x .. 3.0x
+  Timer? _autoScrollTimer;
+  int _autoPageTickCounter = 0;
 
   late TranslatorSettings _settings;
   late final ScrollController _scrollController;
@@ -164,12 +172,65 @@ class _ReaderScreenState extends State<ReaderScreen> {
   }
 
   Future<void> _persistReadingProgressNow() async {
+    final safePage =
+        _currentPageInChapter < 0 ? 0 : _currentPageInChapter;
     await BookDatabase.instance.updateBookReadingProgress(
       bookId: widget.book.id,
       chapterIndex: _currentChapterIndex,
-      pageIndex: _currentPageInChapter,
+      pageIndex: safePage,
       scrollOffset: _currentScrollOffset,
     );
+  }
+
+  void _setAutoScroll(bool enabled) {
+    _autoScrollTimer?.cancel();
+    _autoPageTickCounter = 0;
+
+    if (!enabled) {
+      if (mounted) {
+        setState(() => _autoScrollEnabled = false);
+      } else {
+        _autoScrollEnabled = false;
+      }
+      return;
+    }
+
+    setState(() => _autoScrollEnabled = true);
+    _autoScrollTimer = Timer.periodic(const Duration(milliseconds: 40), (timer) {
+      if (!mounted || !_autoScrollEnabled) {
+        timer.cancel();
+        return;
+      }
+      if (_loadingChapter) return;
+
+      if (_appearance.pageMode == ReaderPageMode.scroll) {
+        if (!_scrollController.hasClients) return;
+        final pos = _scrollController.position;
+        if (pos.maxScrollExtent <= 0) return;
+
+        final stepPx = (1.15 * _autoScrollSpeed).clamp(0.4, 5.5);
+        final nextOffset = _scrollController.offset + stepPx;
+        if (nextOffset >= pos.maxScrollExtent - 1.0) {
+          _scrollController.jumpTo(pos.maxScrollExtent);
+          if (_currentChapterIndex < _chapters.length - 1) {
+            _loadChapter(_currentChapterIndex + 1, startScrollOffset: 0.0);
+          } else {
+            _setAutoScroll(false);
+          }
+        } else {
+          _scrollController.jumpTo(nextOffset);
+        }
+      } else {
+        // В страничном режиме автопереход каждые ~5.5 секунд при скорости 1.0x
+        _autoPageTickCounter++;
+        final ticksPerPage =
+            (135 / _autoScrollSpeed.clamp(0.5, 3.0)).round().clamp(35, 300);
+        if (_autoPageTickCounter >= ticksPerPage) {
+          _autoPageTickCounter = 0;
+          setState(() => _currentPageInChapter++);
+        }
+      }
+    });
   }
 
   Future<void> _initData() async {
@@ -224,11 +285,12 @@ class _ReaderScreenState extends State<ReaderScreen> {
         bookId: widget.book.id,
         chapterIndex: _currentChapterIndex,
         chapterTitle: chapterTitle,
-        pageIndex: _currentPageInChapter,
+        pageIndex: _currentPageInChapter < 0 ? 0 : _currentPageInChapter,
         quoteText: preview.length > 110
             ? '${preview.substring(0, 110)}...'
             : preview,
-        noteText: 'Закладка (стр. ${_currentPageInChapter + 1})',
+        noteText:
+            'Закладка (стр. ${(_currentPageInChapter < 0 ? 0 : _currentPageInChapter) + 1})',
         colorHex: 0xFFD98A3C,
         createdAt: DateTime.now().millisecondsSinceEpoch,
       ),
@@ -290,37 +352,68 @@ class _ReaderScreenState extends State<ReaderScreen> {
     });
   }
 
+  void _turnPageForward() {
+    if (_appearance.pageMode == ReaderPageMode.scroll) {
+      if (_scrollController.hasClients) {
+        final pos = _scrollController.position;
+        if (pos.pixels >= pos.maxScrollExtent - 24 &&
+            _currentChapterIndex < _chapters.length - 1) {
+          _loadChapter(_currentChapterIndex + 1, startScrollOffset: 0.0);
+        } else {
+          _scrollController.animateTo(
+            (pos.pixels + 440).clamp(0.0, pos.maxScrollExtent),
+            duration: const Duration(milliseconds: 200),
+            curve: Curves.easeOut,
+          );
+        }
+      }
+    } else {
+      setState(() => _currentPageInChapter++);
+    }
+  }
+
+  void _turnPageBackward() {
+    if (_appearance.pageMode == ReaderPageMode.scroll) {
+      if (_scrollController.hasClients) {
+        final pos = _scrollController.position;
+        if (pos.pixels <= 24 && _currentChapterIndex > 0) {
+          _loadChapter(
+            _currentChapterIndex - 1,
+            startPage: _lastPageSentinel,
+            startScrollOffset: 999999.0,
+          );
+        } else {
+          _scrollController.animateTo(
+            (pos.pixels - 440).clamp(0.0, pos.maxScrollExtent),
+            duration: const Duration(milliseconds: 200),
+            curve: Curves.easeOut,
+          );
+        }
+      }
+    } else {
+      if (_currentPageInChapter > 0) {
+        setState(() => _currentPageInChapter--);
+      } else if (_currentChapterIndex > 0) {
+        _loadChapter(
+          _currentChapterIndex - 1,
+          startPage: _lastPageSentinel,
+        );
+      }
+    }
+  }
+
   KeyEventResult _onHardwareKeyEvent(FocusNode node, KeyEvent event) {
-    if (!_appearance.volumeButtonsTurnPages || event is! KeyDownEvent) {
+    if (!_appearance.volumeButtonsTurnPages) {
+      return KeyEventResult.ignored;
+    }
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
       return KeyEventResult.ignored;
     }
     if (event.logicalKey == LogicalKeyboardKey.audioVolumeDown) {
-      if (_appearance.pageMode == ReaderPageMode.scroll) {
-        if (_scrollController.hasClients) {
-          _scrollController.animateTo(
-            (_scrollController.offset + 420)
-                .clamp(0.0, _scrollController.position.maxScrollExtent),
-            duration: const Duration(milliseconds: 220),
-            curve: Curves.easeOut,
-          );
-        }
-      } else {
-        setState(() => _currentPageInChapter++);
-      }
+      _turnPageForward();
       return KeyEventResult.handled;
     } else if (event.logicalKey == LogicalKeyboardKey.audioVolumeUp) {
-      if (_appearance.pageMode == ReaderPageMode.scroll) {
-        if (_scrollController.hasClients) {
-          _scrollController.animateTo(
-            (_scrollController.offset - 420)
-                .clamp(0.0, _scrollController.position.maxScrollExtent),
-            duration: const Duration(milliseconds: 220),
-            curve: Curves.easeOut,
-          );
-        }
-      } else if (_currentPageInChapter > 0) {
-        setState(() => _currentPageInChapter--);
-      }
+      _turnPageBackward();
       return KeyEventResult.handled;
     }
     return KeyEventResult.ignored;
@@ -417,7 +510,10 @@ class _ReaderScreenState extends State<ReaderScreen> {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (_scrollController.hasClients) {
           final maxScroll = _scrollController.position.maxScrollExtent;
-          _scrollController.jumpTo(startScrollOffset.clamp(0.0, maxScroll));
+          final targetOffset = startScrollOffset >= 900000.0
+              ? maxScroll
+              : startScrollOffset.clamp(0.0, maxScroll);
+          _scrollController.jumpTo(targetOffset);
         }
       });
     }
@@ -1449,6 +1545,53 @@ class _ReaderScreenState extends State<ReaderScreen> {
                         ),
                       ],
                     ),
+                    const SizedBox(height: 8),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          'Автоскролл (${_autoScrollEnabled ? "ВКЛ" : "ВЫКЛ"})',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: palette.text,
+                          ),
+                        ),
+                        Text(
+                          'Скорость: ${_autoScrollSpeed.toStringAsFixed(1)}x',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: palette.accent,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ],
+                    ),
+                    Row(
+                      children: [
+                        Switch(
+                          activeColor: palette.accent,
+                          value: _autoScrollEnabled,
+                          onChanged: (val) {
+                            _setAutoScroll(val);
+                            setModalState(() {});
+                          },
+                        ),
+                        Expanded(
+                          child: Slider(
+                            min: 0.5,
+                            max: 3.0,
+                            divisions: 10,
+                            activeColor: palette.accent,
+                            value: _autoScrollSpeed,
+                            onChanged: (v) {
+                              setModalState(() => _autoScrollSpeed = v);
+                              setState(() => _autoScrollSpeed = v);
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
                     SwitchListTile(
                       dense: true,
                       contentPadding: EdgeInsets.zero,
@@ -1478,7 +1621,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
                       contentPadding: EdgeInsets.zero,
                       activeColor: palette.accent,
                       title: Text(
-                        'Листать страницы кнопками громкости',
+                        'Листать страницы кнопками громкости (отключаемо)',
                         style: TextStyle(fontSize: 13, color: palette.text),
                       ),
                       value: _appearance.volumeButtonsTurnPages,
@@ -1832,6 +1975,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
 
   @override
   void dispose() {
+    _autoScrollTimer?.cancel();
     GlobalScreenOverlayController.instance.dimOverlay.value = 0.0;
     _brightnessHudTimer?.cancel();
     _saveProgressDebounce?.cancel();
@@ -1881,6 +2025,17 @@ class _ReaderScreenState extends State<ReaderScreen> {
               style: TextStyle(color: palette.text, fontSize: 16),
             ),
             actions: [
+              IconButton(
+                icon: Icon(
+                  _autoScrollEnabled ? Icons.pause_circle : Icons.slow_motion_video,
+                  color: _autoScrollEnabled ? palette.accent : palette.text,
+                  size: 21,
+                ),
+                tooltip: _autoScrollEnabled
+                    ? 'Остановить автоскролл'
+                    : 'Включить автоскролл',
+                onPressed: () => _setAutoScroll(!_autoScrollEnabled),
+              ),
               IconButton(
                 icon: Icon(Icons.search, color: palette.text, size: 21),
                 tooltip: 'Поиск по книге',
@@ -2147,7 +2302,10 @@ class _ReaderScreenState extends State<ReaderScreen> {
                           children: [
                             IconButton(
                               onPressed: _currentChapterIndex > 0
-                                  ? () => _loadChapter(_currentChapterIndex - 1)
+                                  ? () => _loadChapter(
+                                        _currentChapterIndex - 1,
+                                        startPage: _lastPageSentinel,
+                                      )
                                   : null,
                               icon: Icon(
                                 Icons.arrow_back_ios,
@@ -2295,7 +2453,10 @@ class _ReaderScreenState extends State<ReaderScreen> {
                                 },
                                 onPrevChapter: () {
                                   if (_currentChapterIndex > 0) {
-                                    _loadChapter(_currentChapterIndex - 1);
+                                    _loadChapter(
+                                      _currentChapterIndex - 1,
+                                      startPage: _lastPageSentinel,
+                                    );
                                   }
                                 },
                                 onTranslateHere: () => _startQueue(
@@ -2312,6 +2473,54 @@ class _ReaderScreenState extends State<ReaderScreen> {
                   ),
                 ],
               ),
+              if (_autoScrollEnabled)
+                Positioned(
+                  right: 12,
+                  bottom: 16,
+                  child: Material(
+                    color: palette.surface.withOpacity(0.94),
+                    elevation: 4,
+                    borderRadius: BorderRadius.circular(24),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.slow_motion_video,
+                            size: 18,
+                            color: palette.accent,
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            'Авто ${_autoScrollSpeed.toStringAsFixed(1)}x',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                              color: palette.text,
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          InkWell(
+                            borderRadius: BorderRadius.circular(14),
+                            onTap: () => _setAutoScroll(false),
+                            child: Padding(
+                              padding: const EdgeInsets.all(4),
+                              child: Icon(
+                                Icons.close,
+                                size: 16,
+                                color: palette.secondaryText,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
               if (_showBrightnessHud)
                 Center(
                   child: IgnorePointer(
