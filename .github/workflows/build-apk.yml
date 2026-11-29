@@ -1,100 +1,112 @@
-name: Build Flutter APK
-
-on:
-  push:
-    branches: [ main, master ]
-  workflow_dispatch:
-
-jobs:
-  build:
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          flutter-version: '3.29.0'
-          channel: 'stable'
-          cache: true
-
-      - name: Create Android platform files
-        run: flutter create . --platforms=android
-
-      - name: Configure Android NDK 27 and R8 rules
+- name: Configure Volume Key Interception in MainActivity
         run: |
-          cat << 'EOF' > android/app/proguard-rules.pro
-          -keep class com.google.mlkit.** { *; }
-          -dontwarn com.google.mlkit.vision.text.chinese.**
-          -dontwarn com.google.mlkit.vision.text.japanese.**
-          -dontwarn com.google.mlkit.vision.text.korean.**
-          -dontwarn com.google.mlkit.vision.text.devanagari.**
+          KT_MAIN=$(find android/app/src/main -name "MainActivity.kt" | head -n 1)
+          JAVA_MAIN=$(find android/app/src/main -name "MainActivity.java" | head -n 1)
+
+          if [ -n "$KT_MAIN" ]; then
+            PKG=$(grep -E "^package " "$KT_MAIN" | head -n 1)
+            cat << EOF > "$KT_MAIN"
+          $PKG
+
+          import android.view.KeyEvent
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+
+          class MainActivity : FlutterActivity() {
+              private val channelName = "transreader/volume_keys"
+              private var volumeChannel: MethodChannel? = null
+              var interceptVolumeKeys: Boolean = false
+
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  volumeChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
+                  volumeChannel?.setMethodCallHandler { call, result ->
+                      if (call.method == "setIntercept") {
+                          val enabled = call.argument<Boolean>("enabled") ?: false
+                          interceptVolumeKeys = enabled
+                          result.success(null)
+                      } else {
+                          result.notImplemented()
+                      }
+                  }
+              }
+
+              override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+                  if (interceptVolumeKeys) {
+                      if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+                          volumeChannel?.invokeMethod("onVolumeKey", "down")
+                          return true
+                      }
+                      if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
+                          volumeChannel?.invokeMethod("onVolumeKey", "up")
+                          return true
+                      }
+                  }
+                  return super.onKeyDown(keyCode, event)
+              }
+
+              override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+                  if (interceptVolumeKeys && (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP)) {
+                      return true
+                  }
+                  return super.onKeyUp(keyCode, event)
+              }
+          }
           EOF
+          elif [ -n "$JAVA_MAIN" ]; then
+            PKG=$(grep -E "^package " "$JAVA_MAIN" | head -n 1)
+            cat << EOF > "$JAVA_MAIN"
+          $PKG
 
-          KTS_FILE="android/app/build.gradle.kts"
-          GROOVY_FILE="android/app/build.gradle"
+          import android.view.KeyEvent;
+          import androidx.annotation.NonNull;
+          import io.flutter.embedding.android.FlutterActivity;
+          import io.flutter.embedding.engine.FlutterEngine;
+          import io.flutter.plugin.common.MethodChannel;
 
-          if [ -f "$KTS_FILE" ]; then
-            if grep -q "ndkVersion" "$KTS_FILE"; then
-              sed -i 's/ndkVersion.*/ndkVersion = "27.0.12077973"/g' "$KTS_FILE"
-            else
-              sed -i 's/compileSdk.*/&\n    ndkVersion = "27.0.12077973"/' "$KTS_FILE"
-            fi
-            if ! grep -q "proguard-rules.pro" "$KTS_FILE"; then
-              sed -i 's/buildTypes {/buildTypes {\n        release {\n            proguardFiles(\n                getDefaultProguardFile("proguard-android-optimize.txt"),\n                "proguard-rules.pro"\n            )\n        }/' "$KTS_FILE"
-            fi
-          elif [ -f "$GROOVY_FILE" ]; then
-            if grep -q "ndkVersion" "$GROOVY_FILE"; then
-              sed -i 's/ndkVersion.*/ndkVersion "27.0.12077973"/g' "$GROOVY_FILE"
-            else
-              sed -i 's/compileSdkVersion.*/&\n    ndkVersion "27.0.12077973"/' "$GROOVY_FILE"
-            fi
-          fi
+          public class MainActivity extends FlutterActivity {
+              private static final String CHANNEL = "transreader/volume_keys";
+              private MethodChannel volumeChannel;
+              public boolean interceptVolumeKeys = false;
 
-      - name: Install dependencies
-        run: flutter pub get
+              @Override
+              public void configureFlutterEngine(@NonNull FlutterEngine flutterEngine) {
+                  super.configureFlutterEngine(flutterEngine);
+                  volumeChannel = new MethodChannel(flutterEngine.getDartExecutor().getBinaryMessenger(), CHANNEL);
+                  volumeChannel.setMethodCallHandler((call, result) -> {
+                      if ("setIntercept".equals(call.method)) {
+                          Boolean enabled = call.argument("enabled");
+                          interceptVolumeKeys = enabled != null && enabled;
+                          result.success(null);
+                      } else {
+                          result.notImplemented();
+                      }
+                  });
+              }
 
-      - name: Configure AndroidManifest (Name, Internet, Impeller)
-        run: |
-          MANIFEST="android/app/src/main/AndroidManifest.xml"
-          if [ -f "$MANIFEST" ]; then
-            sed -i 's/android:label="[^"]*"/android:label="TransReader"/g' "$MANIFEST"
-            if ! grep -q "android.permission.INTERNET" "$MANIFEST"; then
-              sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' "$MANIFEST"
-            fi
-            if ! grep -q "EnableImpeller" "$MANIFEST"; then
-              sed -i 's|</application>|    <meta-data android:name="io.flutter.embedding.android.EnableImpeller" android:value="false" />\n    </application>|' "$MANIFEST"
-            fi
-          fi
+              @Override
+              public boolean onKeyDown(int keyCode, KeyEvent event) {
+                  if (interceptVolumeKeys) {
+                      if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+                          if (volumeChannel != null) volumeChannel.invokeMethod("onVolumeKey", "down");
+                          return true;
+                      }
+                      if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
+                          if (volumeChannel != null) volumeChannel.invokeMethod("onVolumeKey", "up");
+                          return true;
+                      }
+                  }
+                  return super.onKeyDown(keyCode, event);
+              }
 
-      - name: Generate TransReader app icon
-        run: |
-          if [ -f assets/icon.png ]; then
-            flutter pub add --dev flutter_launcher_icons
-            cat << 'EOF' > flutter_launcher_icons.yaml
-          flutter_launcher_icons:
-            android: true
-            ios: false
-            image_path: "assets/icon.png"
-            adaptive_icon_background: "#2A1B12"
-            adaptive_icon_foreground: "assets/icon.png"
+              @Override
+              public boolean onKeyUp(int keyCode, KeyEvent event) {
+                  if (interceptVolumeKeys && (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP)) {
+                      return true;
+                  }
+                  return super.onKeyUp(keyCode, event);
+              }
+          }
           EOF
-            dart run flutter_launcher_icons
           fi
-
-      - name: Build release APK
-        run: flutter build apk --release
-
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: TransReader-release-apk
-          path: build/app/outputs/flutter-apk/app-release.apk
