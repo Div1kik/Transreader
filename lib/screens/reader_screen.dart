@@ -38,6 +38,8 @@ class ReaderScreen extends StatefulWidget {
 
 class _ReaderScreenState extends State<ReaderScreen> {
   static const int _lastPageSentinel = -1;
+  static const MethodChannel _volumeKeyChannel =
+      MethodChannel('transreader/volume_keys');
 
   List<Chapter> _chapters = [];
   List<ParagraphItem> _paragraphs = [];
@@ -149,6 +151,17 @@ class _ReaderScreenState extends State<ReaderScreen> {
       initialScrollOffset: _currentScrollOffset,
     )..addListener(_onScrollChanged);
 
+    _volumeKeyChannel.setMethodCallHandler((call) async {
+      if (!mounted || !_appearance.volumeButtonsTurnPages) return;
+      if (call.method == 'onVolumeKey') {
+        if (call.arguments == 'down') {
+          _turnPageForward();
+        } else if (call.arguments == 'up') {
+          _turnPageBackward();
+        }
+      }
+    });
+
     _initData();
     _progressSub = widget.queueController.progressStream.listen((p) {
       if (p.activeBookId == widget.book.id) {
@@ -156,6 +169,16 @@ class _ReaderScreenState extends State<ReaderScreen> {
         _refreshChaptersList();
       }
     });
+  }
+
+  Future<void> _syncVolumeKeyInterception() async {
+    final shouldIntercept = mounted && _appearance.volumeButtonsTurnPages;
+    try {
+      await _volumeKeyChannel.invokeMethod<void>(
+        'setIntercept',
+        {'enabled': shouldIntercept},
+      );
+    } catch (_) {}
   }
 
   void _onScrollChanged() {
@@ -221,7 +244,6 @@ class _ReaderScreenState extends State<ReaderScreen> {
           _scrollController.jumpTo(nextOffset);
         }
       } else {
-        // В страничном режиме автопереход каждые ~5.5 секунд при скорости 1.0x
         _autoPageTickCounter++;
         final ticksPerPage =
             (135 / _autoScrollSpeed.clamp(0.5, 3.0)).round().clamp(35, 300);
@@ -247,6 +269,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
         _mlKitModelReady = dictReady;
       });
     }
+    await _syncVolumeKeyInterception();
     await _refreshChaptersList();
 
     final freshBook = await BookDatabase.instance.getBookById(widget.book.id);
@@ -448,10 +471,15 @@ class _ReaderScreenState extends State<ReaderScreen> {
   }
 
   void _updateAppearance(ReaderAppearance next) {
+    final volumeChanged =
+        next.volumeButtonsTurnPages != _appearance.volumeButtonsTurnPages;
     GlobalScreenOverlayController.instance.blueLightFilter.value =
         next.blueLightFilter;
     setState(() => _appearance = next);
     next.save();
+    if (volumeChanged) {
+      _syncVolumeKeyInterception();
+    }
   }
 
   Future<void> _toggleQuickEngine(bool useOffline) async {
@@ -1976,6 +2004,9 @@ class _ReaderScreenState extends State<ReaderScreen> {
   @override
   void dispose() {
     _autoScrollTimer?.cancel();
+    try {
+      _volumeKeyChannel.invokeMethod<void>('setIntercept', {'enabled': false});
+    } catch (_) {}
     GlobalScreenOverlayController.instance.dimOverlay.value = 0.0;
     _brightnessHudTimer?.cancel();
     _saveProgressDebounce?.cancel();
