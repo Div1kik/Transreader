@@ -183,7 +183,7 @@ class _BookPageViewState extends State<BookPageView>
     }
   }
 
-  void _resolvePageAfterPagination() {
+  void _resolvePageAfterPagination({double? preserveRatio}) {
     if (_pages.isEmpty) {
       _currentPage = 0;
       _pendingLastPage = false;
@@ -195,7 +195,18 @@ class _BookPageViewState extends State<BookPageView>
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) widget.onPageChanged?.call(_currentPage);
       });
-    } else if (_currentPage >= _pages.length) {
+      return;
+    }
+    if (preserveRatio != null && _pages.length > 1) {
+      _currentPage = (preserveRatio * (_pages.length - 1))
+          .round()
+          .clamp(0, _pages.length - 1);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) widget.onPageChanged?.call(_currentPage);
+      });
+      return;
+    }
+    if (_currentPage >= _pages.length) {
       _currentPage = (_pages.length - 1).clamp(0, _pages.length - 1);
     } else if (_currentPage < 0) {
       _currentPage = 0;
@@ -1103,10 +1114,17 @@ class _BookPageViewState extends State<BookPageView>
         final signature = _buildSignature(size, textScaler);
 
         if (_lastLayoutSignature != signature || _lastSize != size) {
+          final hadExistingPages = _pages.isNotEmpty &&
+              _lastLayoutSignature != null &&
+              !_pendingLastPage;
+          final prevRatio = hadExistingPages && _pages.length > 1
+              ? (_currentPage / (_pages.length - 1)).clamp(0.0, 1.0)
+              : null;
+
           _lastLayoutSignature = signature;
           _lastSize = size;
           _pages = _paginate(constraints, textScaler);
-          _resolvePageAfterPagination();
+          _resolvePageAfterPagination(preserveRatio: prevRatio);
         }
 
         final isCurl = widget.appearance.pageMode == ReaderPageMode.pageCurl;
