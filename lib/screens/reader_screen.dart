@@ -53,6 +53,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
 
   bool _mlKitModelReady = true;
   bool _downloadingDictInReader = false;
+  bool _advancingScrollChapter = false;
 
   // Затемнение экрана (регулируется свайпом по левому краю для всего экрана)
   double _dimOverlay = 0.0;
@@ -183,8 +184,47 @@ class _ReaderScreenState extends State<ReaderScreen> {
 
   void _onScrollChanged() {
     if (!_scrollController.hasClients) return;
+    final pos = _scrollController.position;
     _currentScrollOffset = _scrollController.offset;
     _scheduleSaveReadingProgress();
+
+    // Бесшовный переход на следующую главу при прокрутке до конца главы
+    if (_appearance.pageMode == ReaderPageMode.scroll &&
+        !_loadingChapter &&
+        !_advancingScrollChapter &&
+        pos.maxScrollExtent > 0 &&
+        pos.pixels >= pos.maxScrollExtent - 8.0 &&
+        _currentChapterIndex < _chapters.length - 1) {
+      _advancingScrollChapter = true;
+      _loadChapter(
+        _currentChapterIndex + 1,
+        startPage: 0,
+        startScrollOffset: 0.0,
+      ).whenComplete(() {
+        if (mounted) {
+          _advancingScrollChapter = false;
+        }
+      });
+    }
+  }
+
+  void _toggleFullscreenControls() {
+    if (_appearance.pageMode == ReaderPageMode.scroll &&
+        _scrollController.hasClients &&
+        _scrollController.position.maxScrollExtent > 0) {
+      final ratio = (_scrollController.offset /
+              _scrollController.position.maxScrollExtent)
+          .clamp(0.0, 1.0);
+      setState(() => _showControls = !_showControls);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_scrollController.hasClients) {
+          final target = ratio * _scrollController.position.maxScrollExtent;
+          _scrollController.jumpTo(target.clamp(0.0, _scrollController.position.maxScrollExtent));
+        }
+      });
+    } else {
+      setState(() => _showControls = !_showControls);
+    }
   }
 
   void _scheduleSaveReadingProgress() {
@@ -2110,7 +2150,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
                   size: 21,
                 ),
                 tooltip: _showControls ? 'Скрыть панель' : 'Показать панель',
-                onPressed: () => setState(() => _showControls = !_showControls),
+                onPressed: _toggleFullscreenControls,
               ),
               IconButton(
                 icon: Icon(Icons.text_fields, color: palette.text, size: 21),
@@ -2471,11 +2511,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
                                   _currentPageInChapter = page;
                                   _scheduleSaveReadingProgress();
                                 },
-                                onCenterTap: () {
-                                  setState(
-                                    () => _showControls = !_showControls,
-                                  );
-                                },
+                                onCenterTap: _toggleFullscreenControls,
                                 onNextChapter: () {
                                   if (_currentChapterIndex <
                                       _chapters.length - 1) {
@@ -2607,6 +2643,9 @@ class _ReaderScreenState extends State<ReaderScreen> {
 
     final fontFam = _appearance.flutterFontFamily;
     final chapterMins = _estimateChapterMinutes();
+    final hasNextChapter = _currentChapterIndex < _chapters.length - 1;
+    final nextChapterTitle =
+        hasNextChapter ? _chapters[_currentChapterIndex + 1].title : null;
 
     return SelectionArea(
       onSelectionChanged: (SelectedContent? content) {
@@ -2651,9 +2690,9 @@ class _ReaderScreenState extends State<ReaderScreen> {
           _appearance.horizontalMargin,
           18,
           _appearance.horizontalMargin,
-          48,
+          56,
         ),
-        itemCount: _paragraphs.length + 1,
+        itemCount: _paragraphs.length + 2,
         itemBuilder: (context, index) {
           if (index == 0) {
             return Padding(
@@ -2681,6 +2720,70 @@ class _ReaderScreenState extends State<ReaderScreen> {
                   ),
                 ],
               ),
+            );
+          }
+
+          if (index == _paragraphs.length + 1) {
+            return Padding(
+              padding: const EdgeInsets.only(top: 24, bottom: 12),
+              child: hasNextChapter
+                  ? Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: palette.surface,
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(
+                          color: palette.accent.withOpacity(0.3),
+                        ),
+                      ),
+                      child: InkWell(
+                        onTap: () => _loadChapter(
+                          _currentChapterIndex + 1,
+                          startScrollOffset: 0.0,
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(Icons.arrow_forward, color: palette.accent),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    'Следующая глава',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: palette.secondaryText,
+                                    ),
+                                  ),
+                                  Text(
+                                    '${_currentChapterIndex + 2}. $nextChapterTitle',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.bold,
+                                      color: palette.text,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    )
+                  : Center(
+                      child: Text(
+                        'Конец книги',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: palette.secondaryText,
+                        ),
+                      ),
+                    ),
             );
           }
 
