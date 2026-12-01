@@ -54,6 +54,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
   bool _mlKitModelReady = true;
   bool _downloadingDictInReader = false;
   bool _advancingScrollChapter = false;
+  DateTime? _lastChapterLoadTime;
+  double _upwardPullAccumulator = 0.0;
 
   // Затемнение экрана (регулируется свайпом по левому краю для всего экрана)
   double _dimOverlay = 0.0;
@@ -182,20 +184,33 @@ class _ReaderScreenState extends State<ReaderScreen> {
     } catch (_) {}
   }
 
+  bool _canAutoChangeScrollChapter() {
+    if (_loadingChapter || _advancingScrollChapter) return false;
+    final loadedAt = _lastChapterLoadTime;
+    if (loadedAt != null &&
+        DateTime.now().difference(loadedAt).inMilliseconds < 450) {
+      return false;
+    }
+    return true;
+  }
+
   void _onScrollChanged() {
     if (!_scrollController.hasClients) return;
     final pos = _scrollController.position;
     _currentScrollOffset = _scrollController.offset;
     _scheduleSaveReadingProgress();
 
+    if (_appearance.pageMode != ReaderPageMode.scroll ||
+        !_canAutoChangeScrollChapter()) {
+      return;
+    }
+
     // Бесшовный переход на следующую главу при прокрутке до конца главы
-    if (_appearance.pageMode == ReaderPageMode.scroll &&
-        !_loadingChapter &&
-        !_advancingScrollChapter &&
-        pos.maxScrollExtent > 0 &&
+    if (pos.maxScrollExtent > 0 &&
         pos.pixels >= pos.maxScrollExtent - 8.0 &&
         _currentChapterIndex < _chapters.length - 1) {
       _advancingScrollChapter = true;
+      _upwardPullAccumulator = 0.0;
       _loadChapter(
         _currentChapterIndex + 1,
         startPage: 0,
@@ -205,7 +220,42 @@ class _ReaderScreenState extends State<ReaderScreen> {
           _advancingScrollChapter = false;
         }
       });
+    } else if (pos.pixels > 4.0) {
+      _upwardPullAccumulator = 0.0;
     }
+  }
+
+  bool _onScrollNotification(ScrollNotification notification) {
+    if (_appearance.pageMode != ReaderPageMode.scroll ||
+        _currentChapterIndex <= 0 ||
+        !_canAutoChangeScrollChapter()) {
+      return false;
+    }
+
+    if (notification is ScrollUpdateNotification) {
+      final delta = notification.scrollDelta ?? 0.0;
+      if (notification.metrics.pixels <= 0.0 && delta < 0.0) {
+        _upwardPullAccumulator += (-delta);
+        if (_upwardPullAccumulator >= 52.0) {
+          _upwardPullAccumulator = 0.0;
+          _advancingScrollChapter = true;
+          _loadChapter(
+            _currentChapterIndex - 1,
+            startPage: _lastPageSentinel,
+            startScrollOffset: 999999.0,
+          ).whenComplete(() {
+            if (mounted) {
+              _advancingScrollChapter = false;
+            }
+          });
+        }
+      } else if (delta > 0.0) {
+        _upwardPullAccumulator = 0.0;
+      }
+    } else if (notification is ScrollEndNotification) {
+      _upwardPullAccumulator = 0.0;
+    }
+    return false;
   }
 
   void _toggleFullscreenControls() {
@@ -219,7 +269,9 @@ class _ReaderScreenState extends State<ReaderScreen> {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (_scrollController.hasClients) {
           final target = ratio * _scrollController.position.maxScrollExtent;
-          _scrollController.jumpTo(target.clamp(0.0, _scrollController.position.maxScrollExtent));
+          _scrollController.jumpTo(
+            target.clamp(0.0, _scrollController.position.maxScrollExtent),
+          );
         }
       });
     } else {
@@ -555,6 +607,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
   }) async {
     if (_chapters.isEmpty) return;
     final safeIdx = index.clamp(0, _chapters.length - 1);
+    _upwardPullAccumulator = 0.0;
     setState(() {
       _currentChapterIndex = safeIdx;
       _currentPageInChapter = startPage;
@@ -572,6 +625,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
     setState(() {
       _paragraphs = items;
       _loadingChapter = false;
+      _lastChapterLoadTime = DateTime.now();
     });
 
     if (_appearance.pageMode == ReaderPageMode.scroll) {
@@ -582,6 +636,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
               ? maxScroll
               : startScrollOffset.clamp(0.0, maxScroll);
           _scrollController.jumpTo(targetOffset);
+          _currentScrollOffset = targetOffset;
         }
       });
     }
@@ -2647,235 +2702,241 @@ class _ReaderScreenState extends State<ReaderScreen> {
     final nextChapterTitle =
         hasNextChapter ? _chapters[_currentChapterIndex + 1].title : null;
 
-    return SelectionArea(
-      onSelectionChanged: (SelectedContent? content) {
-        _scrollSelectedText = content?.plainText ?? '';
-      },
-      contextMenuBuilder: (context, selectableRegionState) {
-        final cleanText = _scrollSelectedText.trim();
-        final items = <ContextMenuButtonItem>[
-          if (cleanText.isNotEmpty) ...[
-            ContextMenuButtonItem(
-              label: 'Перевести',
-              onPressed: () {
-                selectableRegionState.hideToolbar();
-                _showSelectionTranslationSheet(cleanText);
-              },
-            ),
-            ContextMenuButtonItem(
-              label: 'В словарь',
-              onPressed: () {
-                selectableRegionState.hideToolbar();
-                _saveToDictionaryDirectly(cleanText);
-              },
-            ),
-            ContextMenuButtonItem(
-              label: 'В цитаты',
-              onPressed: () {
-                selectableRegionState.hideToolbar();
-                _saveHighlightedQuote(cleanText, 0xFFFFD54F, 0);
-              },
-            ),
-          ],
-          ...selectableRegionState.contextMenuButtonItems,
-        ];
-        return AdaptiveTextSelectionToolbar.buttonItems(
-          anchors: selectableRegionState.contextMenuAnchors,
-          buttonItems: items,
-        );
-      },
-      child: ListView.builder(
-        controller: _scrollController,
-        padding: EdgeInsets.fromLTRB(
-          _appearance.horizontalMargin,
-          18,
-          _appearance.horizontalMargin,
-          56,
-        ),
-        itemCount: _paragraphs.length + 2,
-        itemBuilder: (context, index) {
-          if (index == 0) {
-            return Padding(
-              padding: const EdgeInsets.only(bottom: 18),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    currentChapterTitle,
-                    style: TextStyle(
-                      fontFamily: fontFam,
-                      fontSize: _appearance.fontSize + 5,
-                      fontWeight: FontWeight.bold,
-                      height: 1.3,
-                      color: palette.text,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    '~$chapterMins мин чтения в главе',
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: palette.secondaryText,
-                    ),
-                  ),
-                ],
+    return NotificationListener<ScrollNotification>(
+      onNotification: _onScrollNotification,
+      child: SelectionArea(
+        onSelectionChanged: (SelectedContent? content) {
+          _scrollSelectedText = content?.plainText ?? '';
+        },
+        contextMenuBuilder: (context, selectableRegionState) {
+          final cleanText = _scrollSelectedText.trim();
+          final items = <ContextMenuButtonItem>[
+            if (cleanText.isNotEmpty) ...[
+              ContextMenuButtonItem(
+                label: 'Перевести',
+                onPressed: () {
+                  selectableRegionState.hideToolbar();
+                  _showSelectionTranslationSheet(cleanText);
+                },
               ),
-            );
-          }
-
-          if (index == _paragraphs.length + 1) {
-            return Padding(
-              padding: const EdgeInsets.only(top: 24, bottom: 12),
-              child: hasNextChapter
-                  ? Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: palette.surface,
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(
-                          color: palette.accent.withOpacity(0.3),
-                        ),
-                      ),
-                      child: InkWell(
-                        onTap: () => _loadChapter(
-                          _currentChapterIndex + 1,
-                          startScrollOffset: 0.0,
-                        ),
-                        child: Row(
-                          children: [
-                            Icon(Icons.arrow_forward, color: palette.accent),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    'Следующая глава',
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      color: palette.secondaryText,
-                                    ),
-                                  ),
-                                  Text(
-                                    '${_currentChapterIndex + 2}. $nextChapterTitle',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 14,
-                                      fontWeight: FontWeight.bold,
-                                      color: palette.text,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    )
-                  : Center(
-                      child: Text(
-                        'Конец книги',
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                          color: palette.secondaryText,
-                        ),
+              ContextMenuButtonItem(
+                label: 'В словарь',
+                onPressed: () {
+                  selectableRegionState.hideToolbar();
+                  _saveToDictionaryDirectly(cleanText);
+                },
+              ),
+              ContextMenuButtonItem(
+                label: 'В цитаты',
+                onPressed: () {
+                  selectableRegionState.hideToolbar();
+                  _saveHighlightedQuote(cleanText, 0xFFFFD54F, 0);
+                },
+              ),
+            ],
+            ...selectableRegionState.contextMenuButtonItems,
+          ];
+          return AdaptiveTextSelectionToolbar.buttonItems(
+            anchors: selectableRegionState.contextMenuAnchors,
+            buttonItems: items,
+          );
+        },
+        child: ListView.builder(
+          controller: _scrollController,
+          physics: const AlwaysScrollableScrollPhysics(
+            parent: ClampingScrollPhysics(),
+          ),
+          padding: EdgeInsets.fromLTRB(
+            _appearance.horizontalMargin,
+            18,
+            _appearance.horizontalMargin,
+            56,
+          ),
+          itemCount: _paragraphs.length + 2,
+          itemBuilder: (context, index) {
+            if (index == 0) {
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 18),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      currentChapterTitle,
+                      style: TextStyle(
+                        fontFamily: fontFam,
+                        fontSize: _appearance.fontSize + 5,
+                        fontWeight: FontWeight.bold,
+                        height: 1.3,
+                        color: palette.text,
                       ),
                     ),
-            );
-          }
+                    const SizedBox(height: 4),
+                    Text(
+                      '~$chapterMins мин чтения в главе',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: palette.secondaryText,
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            }
 
-          final p = _paragraphs[index - 1];
-          final hasTranslation = p.isTranslated;
-          final translatedStyle = TextStyle(
-            fontFamily: fontFam,
-            fontSize: _appearance.fontSize,
-            height: _appearance.lineHeight,
-            color: palette.text,
-          );
-          final originalStyle = TextStyle(
-            fontFamily: fontFam,
-            fontSize: (_appearance.fontSize - 3.5).clamp(11.0, 24.0),
-            height: 1.38,
-            color: palette.secondaryText,
-            fontStyle: FontStyle.italic,
-          );
-
-          final formattedSrc = _appearance.paragraphIndent
-              ? '\u00A0\u00A0\u00A0\u00A0${p.sourceText.trim()}'
-              : p.sourceText.trim();
-
-          return Padding(
-            padding: const EdgeInsets.only(bottom: 12),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (_appearance.isOriginalOnly)
-                  Text(
-                    formattedSrc,
-                    textAlign: _appearance.textAlign,
-                    style: translatedStyle,
-                  )
-                else if (hasTranslation && _appearance.showOriginal)
-                  _buildScrollInteractiveText(
-                    palette: palette,
-                    paragraph: p,
-                    text: p.translatedText!,
-                    baseStyle: translatedStyle,
-                    isOriginalText: false,
-                  )
-                else if (hasTranslation)
-                  Text(
-                    _appearance.paragraphIndent
-                        ? '\u00A0\u00A0\u00A0\u00A0${p.translatedText!.trim()}'
-                        : p.translatedText!.trim(),
-                    textAlign: _appearance.textAlign,
-                    style: translatedStyle,
-                  )
-                else
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Expanded(
+            if (index == _paragraphs.length + 1) {
+              return Padding(
+                padding: const EdgeInsets.only(top: 24, bottom: 12),
+                child: hasNextChapter
+                    ? Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: palette.surface,
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: palette.accent.withOpacity(0.3),
+                          ),
+                        ),
+                        child: InkWell(
+                          onTap: () => _loadChapter(
+                            _currentChapterIndex + 1,
+                            startScrollOffset: 0.0,
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(Icons.arrow_forward, color: palette.accent),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      'Следующая глава',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: palette.secondaryText,
+                                      ),
+                                    ),
+                                    Text(
+                                      '${_currentChapterIndex + 2}. $nextChapterTitle',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.bold,
+                                        color: palette.text,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      )
+                    : Center(
                         child: Text(
-                          formattedSrc,
-                          textAlign: _appearance.textAlign,
+                          'Конец книги',
                           style: TextStyle(
-                            fontFamily: fontFam,
-                            fontSize: _appearance.fontSize - 1,
-                            height: _appearance.lineHeight,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
                             color: palette.secondaryText,
                           ),
                         ),
                       ),
-                      const SizedBox(width: 8),
-                      TextButton(
-                        onPressed: () => _startQueue(
-                          overrideMode: TranslateMode.specificChapter,
+              );
+            }
+
+            final p = _paragraphs[index - 1];
+            final hasTranslation = p.isTranslated;
+            final translatedStyle = TextStyle(
+              fontFamily: fontFam,
+              fontSize: _appearance.fontSize,
+              height: _appearance.lineHeight,
+              color: palette.text,
+            );
+            final originalStyle = TextStyle(
+              fontFamily: fontFam,
+              fontSize: (_appearance.fontSize - 3.5).clamp(11.0, 24.0),
+              height: 1.38,
+              color: palette.secondaryText,
+              fontStyle: FontStyle.italic,
+            );
+
+            final formattedSrc = _appearance.paragraphIndent
+                ? '\u00A0\u00A0\u00A0\u00A0${p.sourceText.trim()}'
+                : p.sourceText.trim();
+
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (_appearance.isOriginalOnly)
+                    Text(
+                      formattedSrc,
+                      textAlign: _appearance.textAlign,
+                      style: translatedStyle,
+                    )
+                  else if (hasTranslation && _appearance.showOriginal)
+                    _buildScrollInteractiveText(
+                      palette: palette,
+                      paragraph: p,
+                      text: p.translatedText!,
+                      baseStyle: translatedStyle,
+                      isOriginalText: false,
+                    )
+                  else if (hasTranslation)
+                    Text(
+                      _appearance.paragraphIndent
+                          ? '\u00A0\u00A0\u00A0\u00A0${p.translatedText!.trim()}'
+                          : p.translatedText!.trim(),
+                      textAlign: _appearance.textAlign,
+                      style: translatedStyle,
+                    )
+                  else
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Expanded(
+                          child: Text(
+                            formattedSrc,
+                            textAlign: _appearance.textAlign,
+                            style: TextStyle(
+                              fontFamily: fontFam,
+                              fontSize: _appearance.fontSize - 1,
+                              height: _appearance.lineHeight,
+                              color: palette.secondaryText,
+                            ),
+                          ),
                         ),
-                        child: Text(
-                          'Перевести',
-                          style: TextStyle(color: palette.accent),
+                        const SizedBox(width: 8),
+                        TextButton(
+                          onPressed: () => _startQueue(
+                            overrideMode: TranslateMode.specificChapter,
+                          ),
+                          child: Text(
+                            'Перевести',
+                            style: TextStyle(color: palette.accent),
+                          ),
                         ),
-                      ),
-                    ],
-                  ),
-                if (_appearance.showOriginal && hasTranslation) ...[
-                  const SizedBox(height: 5),
-                  _buildScrollInteractiveText(
-                    palette: palette,
-                    paragraph: p,
-                    text: p.sourceText,
-                    baseStyle: originalStyle,
-                    isOriginalText: true,
-                  ),
+                      ],
+                    ),
+                  if (_appearance.showOriginal && hasTranslation) ...[
+                    const SizedBox(height: 5),
+                    _buildScrollInteractiveText(
+                      palette: palette,
+                      paragraph: p,
+                      text: p.sourceText,
+                      baseStyle: originalStyle,
+                      isOriginalText: true,
+                    ),
+                  ],
                 ],
-              ],
-            ),
-          );
-        },
+              ),
+            );
+          },
+        ),
       ),
     );
   }
