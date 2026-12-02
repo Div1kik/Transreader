@@ -18,8 +18,35 @@ class GlobalScreenOverlayController {
       GlobalScreenOverlayController._();
   GlobalScreenOverlayController._();
 
-  final ValueNotifier<double> dimOverlay = ValueNotifier<double>(0.0);
+  static const MethodChannel _systemChannel =
+      MethodChannel('transreader/volume_keys');
+
+  final ValueNotifier<double> screenBrightness = ValueNotifier<double>(0.75);
   final ValueNotifier<double> blueLightFilter = ValueNotifier<double>(0.0);
+
+  Future<double> syncFromSystemBrightness() async {
+    try {
+      final sysVal =
+          await _systemChannel.invokeMethod<double>('getWindowBrightness');
+      if (sysVal != null) {
+        final clamped = sysVal.clamp(0.0, 1.0);
+        screenBrightness.value = clamped;
+        return clamped;
+      }
+    } catch (_) {}
+    return screenBrightness.value;
+  }
+
+  Future<void> setBrightness(double value) async {
+    final clamped = value.clamp(0.0, 1.0);
+    screenBrightness.value = clamped;
+    try {
+      await _systemChannel.invokeMethod<void>(
+        'setWindowBrightness',
+        {'value': clamped},
+      );
+    } catch (_) {}
+  }
 }
 
 void main() async {
@@ -27,6 +54,7 @@ void main() async {
   final initialAppearance = await ReaderAppearance.load();
   GlobalScreenOverlayController.instance.blueLightFilter.value =
       initialAppearance.blueLightFilter;
+  await GlobalScreenOverlayController.instance.syncFromSystemBrightness();
   runApp(const TransReaderApp());
 }
 
@@ -90,17 +118,6 @@ class TransReaderApp extends StatelessWidget {
                 );
               },
             ),
-            ValueListenableBuilder<double>(
-              valueListenable: GlobalScreenOverlayController.instance.dimOverlay,
-              builder: (context, dim, _) {
-                if (dim <= 0.005) return const SizedBox.shrink();
-                return IgnorePointer(
-                  child: ColoredBox(
-                    color: Colors.black.withOpacity(dim),
-                  ),
-                );
-              },
-            ),
           ],
         );
       },
@@ -116,7 +133,8 @@ class LibraryScreen extends StatefulWidget {
   State<LibraryScreen> createState() => _LibraryScreenState();
 }
 
-class _LibraryScreenState extends State<LibraryScreen> {
+class _LibraryScreenState extends State<LibraryScreen>
+    with WidgetsBindingObserver {
   final SettingsService _settingsService = SettingsService();
   TranslatorSettings _settings = const TranslatorSettings();
   late final TranslatorService _translatorService;
@@ -134,6 +152,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _translatorService = TranslatorService(settings: _settings);
     _queueController = TranslationQueueController(
       db: BookDatabase.instance,
@@ -143,7 +162,15 @@ class _LibraryScreenState extends State<LibraryScreen> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      GlobalScreenOverlayController.instance.syncFromSystemBrightness();
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _dictSearchController.dispose();
     _queueController.stop();
     _queueController.dispose();
@@ -151,6 +178,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   }
 
   Future<void> _initAll() async {
+    await GlobalScreenOverlayController.instance.syncFromSystemBrightness();
     final loadedSettings = await _settingsService.loadSettings();
     final loadedBooks = await BookDatabase.instance.getBooks();
     final loadedDict = await BookDatabase.instance.getDictionaryEntries();
