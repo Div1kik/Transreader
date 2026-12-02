@@ -59,7 +59,7 @@ jobs:
             fi
           fi
 
-      - name: Configure Volume Key Interception in MainActivity
+      - name: Configure Volume Key and System Brightness in MainActivity
         run: |
           KT_MAIN=$(find android/app/src/main -name "MainActivity.kt" | head -n 1)
           JAVA_MAIN=$(find android/app/src/main -name "MainActivity.java" | head -n 1)
@@ -69,6 +69,7 @@ jobs:
             cat << EOF > "$KT_MAIN"
           $PKG
 
+          import android.provider.Settings
           import android.view.KeyEvent
           import io.flutter.embedding.android.FlutterActivity
           import io.flutter.embedding.engine.FlutterEngine
@@ -79,16 +80,47 @@ jobs:
               private var volumeChannel: MethodChannel? = null
               var interceptVolumeKeys: Boolean = false
 
+              private fun readCurrentSystemBrightness(): Double {
+                  val attrBrightness = window.attributes.screenBrightness
+                  if (attrBrightness in 0.0f..1.0f) {
+                      return attrBrightness.toDouble()
+                  }
+                  return try {
+                      val raw = Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS)
+                      (raw / 255.0).coerceIn(0.0, 1.0)
+                  } catch (_: Exception) {
+                      0.75
+                  }
+              }
+
+              private fun applyWindowBrightness(value: Double) {
+                  val clamped = value.coerceIn(0.0, 1.0).toFloat()
+                  runOnUiThread {
+                      val params = window.attributes
+                      params.screenBrightness = clamped
+                      window.attributes = params
+                  }
+              }
+
               override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
                   super.configureFlutterEngine(flutterEngine)
                   volumeChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
                   volumeChannel?.setMethodCallHandler { call, result ->
-                      if (call.method == "setIntercept") {
-                          val enabled = call.argument<Boolean>("enabled") ?: false
-                          interceptVolumeKeys = enabled
-                          result.success(null)
-                      } else {
-                          result.notImplemented()
+                      when (call.method) {
+                          "setIntercept" -> {
+                              val enabled = call.argument<Boolean>("enabled") ?: false
+                              interceptVolumeKeys = enabled
+                              result.success(null)
+                          }
+                          "getWindowBrightness" -> {
+                              result.success(readCurrentSystemBrightness())
+                          }
+                          "setWindowBrightness" -> {
+                              val value = call.argument<Double>("value") ?: 0.75
+                              applyWindowBrightness(value)
+                              result.success(null)
+                          }
+                          else -> result.notImplemented()
                       }
                   }
               }
@@ -120,6 +152,7 @@ jobs:
             cat << EOF > "$JAVA_MAIN"
           $PKG
 
+          import android.provider.Settings;
           import android.view.KeyEvent;
           import androidx.annotation.NonNull;
           import io.flutter.embedding.android.FlutterActivity;
@@ -131,6 +164,28 @@ jobs:
               private MethodChannel volumeChannel;
               public boolean interceptVolumeKeys = false;
 
+              private double readCurrentSystemBrightness() {
+                  float attrBrightness = getWindow().getAttributes().screenBrightness;
+                  if (attrBrightness >= 0.0f && attrBrightness <= 1.0f) {
+                      return attrBrightness;
+                  }
+                  try {
+                      int raw = Settings.System.getInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS);
+                      return Math.max(0.0, Math.min(1.0, raw / 255.0));
+                  } catch (Exception ignored) {
+                      return 0.75;
+                  }
+              }
+
+              private void applyWindowBrightness(double value) {
+                  final float clamped = (float) Math.max(0.0, Math.min(1.0, value));
+                  runOnUiThread(() -> {
+                      android.view.WindowManager.LayoutParams params = getWindow().getAttributes();
+                      params.screenBrightness = clamped;
+                      getWindow().setAttributes(params);
+                  });
+              }
+
               @Override
               public void configureFlutterEngine(@NonNull FlutterEngine flutterEngine) {
                   super.configureFlutterEngine(flutterEngine);
@@ -139,6 +194,12 @@ jobs:
                       if ("setIntercept".equals(call.method)) {
                           Boolean enabled = call.argument("enabled");
                           interceptVolumeKeys = enabled != null && enabled;
+                          result.success(null);
+                      } else if ("getWindowBrightness".equals(call.method)) {
+                          result.success(readCurrentSystemBrightness());
+                      } else if ("setWindowBrightness".equals(call.method)) {
+                          Double value = call.argument("value");
+                          applyWindowBrightness(value != null ? value : 0.75);
                           result.success(null);
                       } else {
                           result.notImplemented();
