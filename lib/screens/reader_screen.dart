@@ -14,6 +14,28 @@ import '../services/translation_queue.dart';
 import '../services/translator_service.dart';
 import '../widgets/book_page_view.dart';
 
+class _ScrollStreamEntry {
+  final int chapterIndex;
+  final String chapterTitle;
+  final int minutesEstimate;
+  final ParagraphItem? paragraph;
+  final bool isChapterHeader;
+
+  const _ScrollStreamEntry.header({
+    required this.chapterIndex,
+    required this.chapterTitle,
+    required this.minutesEstimate,
+  })  : paragraph = null,
+        isChapterHeader = true;
+
+  const _ScrollStreamEntry.paragraph({
+    required this.chapterIndex,
+    required this.chapterTitle,
+    required this.minutesEstimate,
+    required this.paragraph,
+  }) : isChapterHeader = false;
+}
+
 class ReaderScreen extends StatefulWidget {
   final Book book;
   final TranslationQueueController queueController;
@@ -44,6 +66,12 @@ class _ReaderScreenState extends State<ReaderScreen> {
   List<Chapter> _chapters = [];
   List<ParagraphItem> _paragraphs = [];
   List<BookBookmark> _bookmarks = [];
+
+  // Бесшовный поток глав для режима прокрутки
+  final Map<int, List<ParagraphItem>> _loadedScrollChapters = {};
+  List<_ScrollStreamEntry> _scrollEntries = [];
+  bool _loadingAdjacentChapter = false;
+
   int _currentChapterIndex = 0;
   int _currentPageInChapter = 0;
   double _currentScrollOffset = 0.0;
@@ -53,12 +81,9 @@ class _ReaderScreenState extends State<ReaderScreen> {
 
   bool _mlKitModelReady = true;
   bool _downloadingDictInReader = false;
-  bool _advancingScrollChapter = false;
-  DateTime? _lastChapterLoadTime;
-  double _upwardPullAccumulator = 0.0;
 
-  // Затемнение экрана (регулируется свайпом по левому краю для всего экрана)
-  double _dimOverlay = 0.0;
+  // Яркость окна синхронизируется с системной (диапазон 0.0 .. 1.0)
+  double _currentBrightness = 0.75;
   bool _showBrightnessHud = false;
   Timer? _brightnessHudTimer;
 
@@ -75,6 +100,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
 
   final Map<String, String> _wordLookupCache = {};
 
+  int? _scrollHighlightChapter;
   int? _scrollHighlightOrder;
   int? _scrollHighlightSourceToken;
   int? _scrollHighlightTranslatedToken;
@@ -148,6 +174,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
     _currentPageInChapter = widget.book.lastPageIndex;
     _currentScrollOffset = widget.book.lastScrollOffset;
     _specificChapterIndex = widget.book.lastChapterIndex;
+    _currentBrightness =
+        GlobalScreenOverlayController.instance.screenBrightness.value;
 
     _chaptersAheadController = TextEditingController(text: '$_chaptersAhead');
     _scrollController = ScrollController(
@@ -184,14 +212,108 @@ class _ReaderScreenState extends State<ReaderScreen> {
     } catch (_) {}
   }
 
-  bool _canAutoChangeScrollChapter() {
-    if (_loadingChapter || _advancingScrollChapter) return false;
-    final loadedAt = _lastChapterLoadTime;
-    if (loadedAt != null &&
-        DateTime.now().difference(loadedAt).inMilliseconds < 450) {
-      return false;
+  int _estimateMinutesForParagraphs(List<ParagraphItem> items) {
+    int words = 0;
+    for (final p in items) {
+      final t = _appearance.isOriginalOnly
+          ? p.sourceText
+          : (p.translatedText ?? p.sourceText);
+      words += t.split(RegExp(r'\s+')).length;
     }
-    return true;
+    return (words / 190).ceil().clamp(1, 999);
+  }
+
+  void _rebuildScrollEntries() {
+    final sortedIndices = _loadedScrollChapters.keys.toList()..sort();
+    final built = <_ScrollStreamEntry>[];
+    for (final chIdx in sortedIndices) {
+      final items = _loadedScrollChapters[chIdx] ?? const [];
+      final title = (chIdx >= 0 && chIdx < _chapters.length)
+          ? _chapters[chIdx].title
+          : 'Глава ${chIdx + 1}';
+      final mins = _estimateMinutesForParagraphs(items);
+      built.add(
+        _ScrollStreamEntry.header(
+          chapterIndex: chIdx,
+          chapterTitle: title,
+          minutesEstimate: mins,
+        ),
+      );
+      for (final p in items) {
+        built.add(
+          _ScrollStreamEntry.paragraph(
+            chapterIndex: chIdx,
+            chapterTitle: title,
+            minutesEstimate: mins,
+            paragraph: p,
+          ),
+        );
+      }
+    }
+    _scrollEntries = built;
+  }
+
+  Future<void> _appendNextChapterToScrollStream() async {
+    if (_loadingAdjacentChapter) return;
+    final maxLoaded = _loadedScrollChapters.keys.isEmpty
+        ? _currentChapterIndex
+        : (_loadedScrollChapters.keys.toList()..sort()).last;
+    final nextIdx = maxLoaded + 1;
+    if (nextIdx >= _chapters.length) return;
+
+    _loadingAdjacentChapter = true;
+    try {
+      final nextItems = await BookDatabase.instance.getChapterParagraphs(
+        widget.book.id,
+        nextIdx,
+      );
+      if (!mounted) return;
+      _loadedScrollChapters[nextIdx] = nextItems;
+      _rebuildScrollEntries();
+      setState(() {});
+    } finally {
+      if (mounted) {
+        _loadingAdjacentChapter = false;
+      }
+    }
+  }
+
+  Future<void> _prependPreviousChapterToScrollStream() async {
+    if (_loadingAdjacentChapter || !_scrollController.hasClients) return;
+    final minLoaded = _loadedScrollChapters.keys.isEmpty
+        ? _currentChapterIndex
+        : (_loadedScrollChapters.keys.toList()..sort()).first;
+    final prevIdx = minLoaded - 1;
+    if (prevIdx < 0) return;
+
+    _loadingAdjacentChapter = true;
+    try {
+      final prevItems = await BookDatabase.instance.getChapterParagraphs(
+        widget.book.id,
+        prevIdx,
+      );
+      if (!mounted || !_scrollController.hasClients) return;
+
+      final oldMax = _scrollController.position.maxScrollExtent;
+      final oldOffset = _scrollController.offset;
+
+      _loadedScrollChapters[prevIdx] = prevItems;
+      _rebuildScrollEntries();
+      setState(() {});
+
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_scrollController.hasClients) return;
+        final newMax = _scrollController.position.maxScrollExtent;
+        final addedHeight = (newMax - oldMax).clamp(0.0, 999999.0);
+        final target = (oldOffset + addedHeight)
+            .clamp(0.0, _scrollController.position.maxScrollExtent);
+        _scrollController.jumpTo(target);
+      });
+    } finally {
+      if (mounted) {
+        _loadingAdjacentChapter = false;
+      }
+    }
   }
 
   void _onScrollChanged() {
@@ -200,62 +322,14 @@ class _ReaderScreenState extends State<ReaderScreen> {
     _currentScrollOffset = _scrollController.offset;
     _scheduleSaveReadingProgress();
 
-    if (_appearance.pageMode != ReaderPageMode.scroll ||
-        !_canAutoChangeScrollChapter()) {
-      return;
-    }
-
-    // Бесшовный переход на следующую главу при прокрутке до конца главы
-    if (pos.maxScrollExtent > 0 &&
-        pos.pixels >= pos.maxScrollExtent - 8.0 &&
-        _currentChapterIndex < _chapters.length - 1) {
-      _advancingScrollChapter = true;
-      _upwardPullAccumulator = 0.0;
-      _loadChapter(
-        _currentChapterIndex + 1,
-        startPage: 0,
-        startScrollOffset: 0.0,
-      ).whenComplete(() {
-        if (mounted) {
-          _advancingScrollChapter = false;
-        }
-      });
-    } else if (pos.pixels > 4.0) {
-      _upwardPullAccumulator = 0.0;
-    }
-  }
-
-  bool _onScrollNotification(ScrollNotification notification) {
-    if (_appearance.pageMode != ReaderPageMode.scroll ||
-        _currentChapterIndex <= 0 ||
-        !_canAutoChangeScrollChapter()) {
-      return false;
-    }
-
-    if (notification is ScrollUpdateNotification) {
-      final delta = notification.scrollDelta ?? 0.0;
-      if (notification.metrics.pixels <= 0.0 && delta < 0.0) {
-        _upwardPullAccumulator += (-delta);
-        if (_upwardPullAccumulator >= 52.0) {
-          _upwardPullAccumulator = 0.0;
-          _advancingScrollChapter = true;
-          _loadChapter(
-            _currentChapterIndex - 1,
-            startPage: _lastPageSentinel,
-            startScrollOffset: 999999.0,
-          ).whenComplete(() {
-            if (mounted) {
-              _advancingScrollChapter = false;
-            }
-          });
-        }
-      } else if (delta > 0.0) {
-        _upwardPullAccumulator = 0.0;
+    if (_appearance.pageMode == ReaderPageMode.scroll && !_loadingChapter) {
+      if (pos.maxScrollExtent > 0 &&
+          pos.pixels >= pos.maxScrollExtent - 260.0) {
+        _appendNextChapterToScrollStream();
+      } else if (pos.pixels <= 140.0) {
+        _prependPreviousChapterToScrollStream();
       }
-    } else if (notification is ScrollEndNotification) {
-      _upwardPullAccumulator = 0.0;
     }
-    return false;
   }
 
   void _toggleFullscreenControls() {
@@ -327,10 +401,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
         final nextOffset = _scrollController.offset + stepPx;
         if (nextOffset >= pos.maxScrollExtent - 1.0) {
           _scrollController.jumpTo(pos.maxScrollExtent);
-          if (_currentChapterIndex < _chapters.length - 1) {
-            _loadChapter(_currentChapterIndex + 1, startScrollOffset: 0.0);
-          } else {
-            _setAutoScroll(false);
+          if (!_loadingAdjacentChapter) {
+            _appendNextChapterToScrollStream();
           }
         } else {
           _scrollController.jumpTo(nextOffset);
@@ -348,6 +420,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
   }
 
   Future<void> _initData() async {
+    final sysBrightness =
+        await GlobalScreenOverlayController.instance.syncFromSystemBrightness();
     final savedAppearance = await ReaderAppearance.load();
     final dictReady = await OfflineTranslatorService.instance.isPairDownloaded(
       targetLanguage: _settings.targetLanguage,
@@ -357,6 +431,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
         savedAppearance.blueLightFilter;
     if (mounted) {
       setState(() {
+        _currentBrightness = sysBrightness;
         _appearance = savedAppearance;
         _mlKitModelReady = dictReady;
       });
@@ -455,10 +530,10 @@ class _ReaderScreenState extends State<ReaderScreen> {
   }
 
   void _handleBrightnessDelta(double delta) {
-    final nextDim = (_dimOverlay - delta * 0.85).clamp(0.0, 0.72);
-    GlobalScreenOverlayController.instance.dimOverlay.value = nextDim;
+    final nextBrightness = (_currentBrightness + delta * 1.15).clamp(0.0, 1.0);
+    GlobalScreenOverlayController.instance.setBrightness(nextBrightness);
     setState(() {
-      _dimOverlay = nextDim;
+      _currentBrightness = nextBrightness;
       _showBrightnessHud = true;
     });
     _brightnessHudTimer?.cancel();
@@ -471,16 +546,11 @@ class _ReaderScreenState extends State<ReaderScreen> {
     if (_appearance.pageMode == ReaderPageMode.scroll) {
       if (_scrollController.hasClients) {
         final pos = _scrollController.position;
-        if (pos.pixels >= pos.maxScrollExtent - 24 &&
-            _currentChapterIndex < _chapters.length - 1) {
-          _loadChapter(_currentChapterIndex + 1, startScrollOffset: 0.0);
-        } else {
-          _scrollController.animateTo(
-            (pos.pixels + 440).clamp(0.0, pos.maxScrollExtent),
-            duration: const Duration(milliseconds: 200),
-            curve: Curves.easeOut,
-          );
-        }
+        _scrollController.animateTo(
+          (pos.pixels + 440).clamp(0.0, pos.maxScrollExtent),
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOut,
+        );
       }
     } else {
       setState(() => _currentPageInChapter++);
@@ -491,19 +561,11 @@ class _ReaderScreenState extends State<ReaderScreen> {
     if (_appearance.pageMode == ReaderPageMode.scroll) {
       if (_scrollController.hasClients) {
         final pos = _scrollController.position;
-        if (pos.pixels <= 24 && _currentChapterIndex > 0) {
-          _loadChapter(
-            _currentChapterIndex - 1,
-            startPage: _lastPageSentinel,
-            startScrollOffset: 999999.0,
-          );
-        } else {
-          _scrollController.animateTo(
-            (pos.pixels - 440).clamp(0.0, pos.maxScrollExtent),
-            duration: const Duration(milliseconds: 200),
-            curve: Curves.easeOut,
-          );
-        }
+        _scrollController.animateTo(
+          (pos.pixels - 440).clamp(0.0, pos.maxScrollExtent),
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOut,
+        );
       }
     } else {
       if (_currentPageInChapter > 0) {
@@ -565,9 +627,13 @@ class _ReaderScreenState extends State<ReaderScreen> {
   void _updateAppearance(ReaderAppearance next) {
     final volumeChanged =
         next.volumeButtonsTurnPages != _appearance.volumeButtonsTurnPages;
+    final displayChanged = next.textDisplay != _appearance.textDisplay;
     GlobalScreenOverlayController.instance.blueLightFilter.value =
         next.blueLightFilter;
     setState(() => _appearance = next);
+    if (displayChanged && _loadedScrollChapters.isNotEmpty) {
+      _rebuildScrollEntries();
+    }
     next.save();
     if (volumeChanged) {
       _syncVolumeKeyInterception();
@@ -597,6 +663,9 @@ class _ReaderScreenState extends State<ReaderScreen> {
         _specificChapterIndex = (_chapters.length - 1).clamp(0, _chapters.length);
       }
     });
+    if (_loadedScrollChapters.isNotEmpty) {
+      _rebuildScrollEntries();
+    }
   }
 
   Future<void> _loadChapter(
@@ -607,12 +676,12 @@ class _ReaderScreenState extends State<ReaderScreen> {
   }) async {
     if (_chapters.isEmpty) return;
     final safeIdx = index.clamp(0, _chapters.length - 1);
-    _upwardPullAccumulator = 0.0;
     setState(() {
       _currentChapterIndex = safeIdx;
       _currentPageInChapter = startPage;
       _currentScrollOffset = startScrollOffset;
       _loadingChapter = true;
+      _scrollHighlightChapter = null;
       _scrollHighlightOrder = null;
       _scrollHighlightSourceToken = null;
       _scrollHighlightTranslatedToken = null;
@@ -622,10 +691,15 @@ class _ReaderScreenState extends State<ReaderScreen> {
       safeIdx,
     );
     if (!mounted) return;
+
+    _loadedScrollChapters
+      ..clear()
+      ..[safeIdx] = items;
+    _rebuildScrollEntries();
+
     setState(() {
       _paragraphs = items;
       _loadingChapter = false;
-      _lastChapterLoadTime = DateTime.now();
     });
 
     if (_appearance.pageMode == ReaderPageMode.scroll) {
@@ -654,6 +728,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
       _currentChapterIndex,
     );
     if (!mounted) return;
+    _loadedScrollChapters[_currentChapterIndex] = items;
+    _rebuildScrollEntries();
     setState(() {
       _paragraphs = items;
       _loadingChapter = false;
@@ -1948,6 +2024,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
   }
 
   Future<void> _onScrollWordTap({
+    required int chapterIndex,
     required ParagraphItem paragraph,
     required int tokenIndex,
     required String rawWord,
@@ -1957,11 +2034,13 @@ class _ReaderScreenState extends State<ReaderScreen> {
     final cleanWord = _normalizeWord(rawWord);
     if (cleanWord.isEmpty || !paragraph.isTranslated) return;
 
-    if (_scrollHighlightOrder == paragraph.orderIndex &&
+    if (_scrollHighlightChapter == chapterIndex &&
+        _scrollHighlightOrder == paragraph.orderIndex &&
         ((isOriginalText && _scrollHighlightSourceToken == tokenIndex) ||
             (!isOriginalText &&
                 _scrollHighlightTranslatedToken == tokenIndex))) {
       setState(() {
+        _scrollHighlightChapter = null;
         _scrollHighlightOrder = null;
         _scrollHighlightSourceToken = null;
         _scrollHighlightTranslatedToken = null;
@@ -1983,6 +2062,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
     );
 
     setState(() {
+      _scrollHighlightChapter = chapterIndex;
       _scrollHighlightOrder = paragraph.orderIndex;
       if (isOriginalText) {
         _scrollHighlightSourceToken = tokenIndex;
@@ -2002,7 +2082,10 @@ class _ReaderScreenState extends State<ReaderScreen> {
           relativePosition: relPos,
         );
         if (!mounted) return;
-        if (_scrollHighlightOrder != paragraph.orderIndex) return;
+        if (_scrollHighlightChapter != chapterIndex ||
+            _scrollHighlightOrder != paragraph.orderIndex) {
+          return;
+        }
 
         final matchedToken = _findBestMatchToken(
           paragraph: paragraph,
@@ -2026,6 +2109,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
 
   Widget _buildScrollInteractiveText({
     required ReaderPalette palette,
+    required int chapterIndex,
     required ParagraphItem paragraph,
     required String text,
     required TextStyle baseStyle,
@@ -2034,7 +2118,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
     final formatted = _appearance.paragraphIndent
         ? '\u00A0\u00A0\u00A0\u00A0${text.trim()}'
         : text.trim();
-    final activeToken = _scrollHighlightOrder == paragraph.orderIndex
+    final activeToken = (_scrollHighlightChapter == chapterIndex &&
+            _scrollHighlightOrder == paragraph.orderIndex)
         ? (isOriginalText
             ? _scrollHighlightSourceToken
             : _scrollHighlightTranslatedToken)
@@ -2068,6 +2153,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
                 : null,
             recognizer: TapGestureRecognizer()
               ..onTap = () => _onScrollWordTap(
+                    chapterIndex: chapterIndex,
                     paragraph: paragraph,
                     tokenIndex: i,
                     rawWord: token,
@@ -2085,24 +2171,12 @@ class _ReaderScreenState extends State<ReaderScreen> {
     );
   }
 
-  int _estimateChapterMinutes() {
-    int words = 0;
-    for (final p in _paragraphs) {
-      final t = _appearance.isOriginalOnly
-          ? p.sourceText
-          : (p.translatedText ?? p.sourceText);
-      words += t.split(RegExp(r'\s+')).length;
-    }
-    return (words / 190).ceil().clamp(1, 999);
-  }
-
   @override
   void dispose() {
     _autoScrollTimer?.cancel();
     try {
       _volumeKeyChannel.invokeMethod<void>('setIntercept', {'enabled': false});
     } catch (_) {}
-    GlobalScreenOverlayController.instance.dimOverlay.value = 0.0;
     _brightnessHudTimer?.cancel();
     _saveProgressDebounce?.cancel();
     _persistReadingProgressNow();
@@ -2153,7 +2227,9 @@ class _ReaderScreenState extends State<ReaderScreen> {
             actions: [
               IconButton(
                 icon: Icon(
-                  _autoScrollEnabled ? Icons.pause_circle : Icons.slow_motion_video,
+                  _autoScrollEnabled
+                      ? Icons.pause_circle
+                      : Icons.slow_motion_video,
                   color: _autoScrollEnabled ? palette.accent : palette.text,
                   size: 21,
                 ),
@@ -2551,7 +2627,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
                             ),
                           )
                         : _appearance.pageMode == ReaderPageMode.scroll
-                            ? _buildScrollReader(palette, currentChapterTitle)
+                            ? _buildScrollReader(palette)
                             : BookPageView(
                                 key: ValueKey(
                                   'book_view_$_currentChapterIndex',
@@ -2665,7 +2741,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
                           ),
                           const SizedBox(width: 10),
                           Text(
-                            'Яркость: ${((1.0 - _dimOverlay) * 100).round()}%',
+                            'Яркость: ${(_currentBrightness * 100).round()}%',
                             style: const TextStyle(
                               color: Colors.white,
                               fontWeight: FontWeight.bold,
@@ -2683,11 +2759,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
     );
   }
 
-  Widget _buildScrollReader(
-    ReaderPalette palette,
-    String currentChapterTitle,
-  ) {
-    if (_paragraphs.isEmpty) {
+  Widget _buildScrollReader(ReaderPalette palette) {
+    if (_scrollEntries.isEmpty) {
       return Center(
         child: Text(
           'В главе нет текста',
@@ -2697,13 +2770,17 @@ class _ReaderScreenState extends State<ReaderScreen> {
     }
 
     final fontFam = _appearance.flutterFontFamily;
-    final chapterMins = _estimateChapterMinutes();
-    final hasNextChapter = _currentChapterIndex < _chapters.length - 1;
-    final nextChapterTitle =
-        hasNextChapter ? _chapters[_currentChapterIndex + 1].title : null;
 
-    return NotificationListener<ScrollNotification>(
-      onNotification: _onScrollNotification,
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onVerticalDragUpdate: (details) {
+        final w = MediaQuery.of(context).size.width;
+        final h = MediaQuery.of(context).size.height;
+        if (details.localPosition.dx < w * 0.16 && h > 0) {
+          final delta = -(details.primaryDelta ?? 0) / h;
+          _handleBrightnessDelta(delta);
+        }
+      },
       child: SelectionArea(
         onSelectionChanged: (SelectedContent? content) {
           _scrollSelectedText = content?.plainText ?? '';
@@ -2743,25 +2820,34 @@ class _ReaderScreenState extends State<ReaderScreen> {
         },
         child: ListView.builder(
           controller: _scrollController,
-          physics: const AlwaysScrollableScrollPhysics(
-            parent: ClampingScrollPhysics(),
-          ),
           padding: EdgeInsets.fromLTRB(
             _appearance.horizontalMargin,
             18,
             _appearance.horizontalMargin,
             56,
           ),
-          itemCount: _paragraphs.length + 2,
+          itemCount: _scrollEntries.length,
           itemBuilder: (context, index) {
-            if (index == 0) {
+            final entry = _scrollEntries[index];
+
+            if (entry.isChapterHeader) {
               return Padding(
-                padding: const EdgeInsets.only(bottom: 18),
+                padding: EdgeInsets.only(
+                  top: entry.chapterIndex == _currentChapterIndex ? 0 : 28,
+                  bottom: 18,
+                ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
+                    if (entry.chapterIndex != _currentChapterIndex)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 16),
+                        child: Divider(
+                          color: palette.secondaryText.withOpacity(0.25),
+                        ),
+                      ),
                     Text(
-                      currentChapterTitle,
+                      entry.chapterTitle,
                       style: TextStyle(
                         fontFamily: fontFam,
                         fontSize: _appearance.fontSize + 5,
@@ -2772,7 +2858,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      '~$chapterMins мин чтения в главе',
+                      '~${entry.minutesEstimate} мин чтения в главе',
                       style: TextStyle(
                         fontSize: 12,
                         color: palette.secondaryText,
@@ -2783,71 +2869,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
               );
             }
 
-            if (index == _paragraphs.length + 1) {
-              return Padding(
-                padding: const EdgeInsets.only(top: 24, bottom: 12),
-                child: hasNextChapter
-                    ? Container(
-                        width: double.infinity,
-                        padding: const EdgeInsets.all(14),
-                        decoration: BoxDecoration(
-                          color: palette.surface,
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(
-                            color: palette.accent.withOpacity(0.3),
-                          ),
-                        ),
-                        child: InkWell(
-                          onTap: () => _loadChapter(
-                            _currentChapterIndex + 1,
-                            startScrollOffset: 0.0,
-                          ),
-                          child: Row(
-                            children: [
-                              Icon(Icons.arrow_forward, color: palette.accent),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      'Следующая глава',
-                                      style: TextStyle(
-                                        fontSize: 11,
-                                        color: palette.secondaryText,
-                                      ),
-                                    ),
-                                    Text(
-                                      '${_currentChapterIndex + 2}. $nextChapterTitle',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 14,
-                                        fontWeight: FontWeight.bold,
-                                        color: palette.text,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      )
-                    : Center(
-                        child: Text(
-                          'Конец книги',
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            color: palette.secondaryText,
-                          ),
-                        ),
-                      ),
-              );
-            }
-
-            final p = _paragraphs[index - 1];
+            final p = entry.paragraph!;
             final hasTranslation = p.isTranslated;
             final translatedStyle = TextStyle(
               fontFamily: fontFam,
@@ -2881,6 +2903,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
                   else if (hasTranslation && _appearance.showOriginal)
                     _buildScrollInteractiveText(
                       palette: palette,
+                      chapterIndex: entry.chapterIndex,
                       paragraph: p,
                       text: p.translatedText!,
                       baseStyle: translatedStyle,
@@ -2926,6 +2949,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
                     const SizedBox(height: 5),
                     _buildScrollInteractiveText(
                       palette: palette,
+                      chapterIndex: entry.chapterIndex,
                       paragraph: p,
                       text: p.sourceText,
                       baseStyle: originalStyle,
