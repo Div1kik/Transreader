@@ -346,6 +346,21 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
+      - name: Patch onnxruntime plugin compileSdk
+        run: |
+          CACHE="${PUB_CACHE:-$HOME/.pub-cache}"
+          GRADLE=$(find "$CACHE" -path '*/onnxruntime-*/android/build.gradle' | head -n 1)
+          if [ -z "$GRADLE" ]; then
+            echo "onnxruntime android/build.gradle not found in $CACHE"
+            exit 1
+          fi
+          echo "Patching $GRADLE"
+          # Плагин 1.4.1 пинит compileSdkVersion 33, и release-сборка падает
+          # на checkReleaseAarMetadata (AndroidX требует 34+).
+          sed -i -E 's/compileSdkVersion[[:space:]]+[0-9]+/compileSdkVersion 35/' "$GRADLE"
+          sed -i -E 's/compileSdk[[:space:]]+[0-9]+/compileSdk 35/' "$GRADLE"
+          grep -n "compileSdk" "$GRADLE"
+
       - name: Configure AndroidManifest (Name, Internet, Impeller)
         run: |
           MANIFEST="android/app/src/main/AndroidManifest.xml"
