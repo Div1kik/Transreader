@@ -132,7 +132,7 @@ class TransReaderApp extends StatelessWidget {
   }
 }
 
-enum _LibraryGroupMode { all, author, series }
+enum _LibraryGroupMode { all, author, series, smart }
 
 class _LibraryRow {
   final bool isHeader;
@@ -176,6 +176,7 @@ class _LibraryScreenState extends State<LibraryScreen>
   final TextEditingController _librarySearchController =
       TextEditingController();
   _LibraryGroupMode _groupMode = _LibraryGroupMode.all;
+  final Set<String> _collapsedGroups = {};
   int _todayReadingSeconds = 0;
 
   bool _loading = true;
@@ -464,91 +465,172 @@ class _LibraryScreenState extends State<LibraryScreen>
     indexCtrl.dispose();
   }
 
+  static bool _isSupportedImport(String lowerName) {
+    return lowerName.endsWith('.txt') ||
+        lowerName.endsWith('.fb2') ||
+        lowerName.endsWith('.epub') ||
+        lowerName.endsWith('.pdf') ||
+        ComicParser.isComicFileName(lowerName);
+  }
+
   Future<void> _importBook() async {
     try {
       final result = await FilePicker.platform.pickFiles(
         type: FileType.any,
-        withData: true,
+        allowMultiple: true,
+        withData: false,
       );
       if (result == null || result.files.isEmpty) return;
 
-      final file = result.files.first;
-      final lowerName = file.name.toLowerCase();
-      final isComic = lowerName.endsWith('.cbz') ||
-          lowerName.endsWith('.zip') ||
-          lowerName.endsWith('.cbr') ||
-          lowerName.endsWith('.rar');
-      if (!lowerName.endsWith('.txt') &&
-          !lowerName.endsWith('.fb2') &&
-          !lowerName.endsWith('.epub') &&
-          !lowerName.endsWith('.pdf') &&
-          !isComic) {
+      final picked = result.files;
+      final supported = picked
+          .where((f) => _isSupportedImport(f.name.toLowerCase()))
+          .toList();
+      final skipped = picked.length - supported.length;
+      if (supported.isEmpty) {
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text(
-              'Выберите файл формата .pdf, .epub, .fb2, .txt, .cbz, .zip или .cbr',
+              'Выберите файлы форматов .pdf, .epub, .fb2, .txt, .cbz, .zip, .cbr или .rar',
             ),
           ),
         );
         return;
       }
 
+      final total = supported.length;
       setState(() {
         _importing = true;
-        _importStatusText =
-            isComic ? 'Подготовка комикса...' : 'Чтение файла...';
+        _importStatusText = total == 1
+            ? 'Подготовка...'
+            : 'Импорт 1 из $total: ${supported.first.name}';
       });
-      final bytes = file.bytes ??
-          (file.path != null ? await File(file.path!).readAsBytes() : null);
 
-      if (bytes == null) {
-        throw Exception('Не удалось прочитать файл книги');
+      int imported = 0;
+      final errors = <String>[];
+
+      for (int i = 0; i < total; i++) {
+        final file = supported[i];
+        final lowerName = file.name.toLowerCase();
+        final isComic = ComicParser.isComicFileName(lowerName);
+        final prefix = total > 1 ? 'Импорт ${i + 1} из $total: ${file.name}' : null;
+        if (mounted) {
+          setState(() {
+            _importStatusText = prefix ??
+                (isComic ? 'Подготовка комикса...' : 'Чтение файла...');
+          });
+        }
+        try {
+          final bytes = file.bytes ??
+              (file.path != null
+                  ? await File(file.path!).readAsBytes()
+                  : null);
+          if (bytes == null) {
+            throw Exception('Не удалось прочитать файл');
+          }
+          // Микросекунды + индекс, чтобы id не совпал при быстром импорте подряд.
+          final bookId =
+              '${DateTime.now().microsecondsSinceEpoch}${i % 100}';
+
+          if (isComic) {
+            final parsedComic = await ComicParser.parseBytes(
+              bytes: bytes,
+              fileName: file.name,
+              bookId: bookId,
+              onProgress: (status) {
+                if (!mounted) return;
+                setState(() {
+                  _importStatusText =
+                      prefix == null ? status : '$prefix\n$status';
+                });
+              },
+            );
+            await BookDatabase.instance.insertComicWithPages(
+              parsedComic.book,
+              parsedComic.chapters,
+              parsedComic.pages,
+            );
+          } else {
+            final parsed = await BookParser.parse(
+              bytes: bytes,
+              bookId: bookId,
+              fileName: file.name,
+              onProgress: (status) {
+                if (!mounted) return;
+                setState(() {
+                  _importStatusText =
+                      prefix == null ? status : '$prefix\n$status';
+                });
+              },
+            );
+            await BookDatabase.instance.insertBookWithChapters(
+              parsed.book,
+              parsed.chapters,
+              parsed.paragraphs,
+            );
+            // Сохраняем исходный файл для полного бэкапа на сервер.
+            await BookDatabase.instance.saveOriginalFile(
+              bookId,
+              file.name,
+              bytes,
+            );
+          }
+          imported++;
+        } catch (e) {
+          errors.add('${file.name}: $e');
+        }
       }
 
-      final bookId = DateTime.now().millisecondsSinceEpoch.toString();
-
-      if (isComic) {
-        final parsedComic = await ComicParser.parseBytes(
-          bytes: bytes,
-          fileName: file.name,
-          bookId: bookId,
-          onProgress: (status) {
-            if (mounted) {
-              setState(() => _importStatusText = status);
-            }
-          },
-        );
-        await BookDatabase.instance.insertComicWithPages(
-          parsedComic.book,
-          parsedComic.chapters,
-          parsedComic.pages,
+      await _reloadAll();
+      if (!mounted) return;
+      if (errors.isNotEmpty) {
+        await showDialog<void>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: Text(
+              imported > 0 ? 'Импорт завершён' : 'Не удалось импортировать',
+            ),
+            content: SizedBox(
+              width: double.maxFinite,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Импортировано: $imported из $total'
+                    '${skipped > 0 ? ', пропущено неподдерживаемых: $skipped' : ''}',
+                  ),
+                  const SizedBox(height: 10),
+                  Flexible(
+                    child: SingleChildScrollView(
+                      child: Text(
+                        errors.join('\n\n'),
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          color: Color(0xFFA89E93),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: const Text('Понятно'),
+              ),
+            ],
+          ),
         );
       } else {
-        final parsed = await BookParser.parse(
-          bytes: bytes,
-          bookId: bookId,
-          fileName: file.name,
-          onProgress: (status) {
-            if (mounted) {
-              setState(() => _importStatusText = status);
-            }
-          },
-        );
-
-        await BookDatabase.instance.insertBookWithChapters(
-          parsed.book,
-          parsed.chapters,
-          parsed.paragraphs,
-        );
-        // Сохраняем исходный файл для полного бэкапа на сервер.
-        await BookDatabase.instance.saveOriginalFile(
-          bookId,
-          file.name,
-          bytes,
+        final parts = <String>['Импортировано: $imported'];
+        if (skipped > 0) parts.add('пропущено: $skipped');
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(parts.join(' • '))),
         );
       }
-      await _reloadAll();
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -898,7 +980,7 @@ class _LibraryScreenState extends State<LibraryScreen>
                     )
                   : const Icon(Icons.add),
               label: Text(
-                _importing ? 'Загрузка...' : 'Добавить книгу',
+                _importing ? 'Загрузка...' : 'Добавить книги',
                 style: const TextStyle(fontWeight: FontWeight.w600),
               ),
             )
@@ -1095,11 +1177,138 @@ class _LibraryScreenState extends State<LibraryScreen>
     );
   }
 
+  static int _naturalCompare(String a, String b) {
+    final ra = RegExp(r'(\d+|\D+)').allMatches(a.toLowerCase());
+    final rb = RegExp(r'(\d+|\D+)').allMatches(b.toLowerCase());
+    final la = ra.map((m) => m.group(0)!).toList();
+    final lb = rb.map((m) => m.group(0)!).toList();
+    final len = la.length < lb.length ? la.length : lb.length;
+    for (int i = 0; i < len; i++) {
+      final sa = la[i];
+      final sb = lb[i];
+      final na = int.tryParse(sa);
+      final nb = int.tryParse(sb);
+      if (na != null && nb != null) {
+        if (na != nb) return na.compareTo(nb);
+      } else {
+        final cmp = sa.compareTo(sb);
+        if (cmp != 0) return cmp;
+      }
+    }
+    return la.length.compareTo(lb.length);
+  }
+
+  /// Название «серии» для умной группировки: явный цикл из метаданных,
+  /// иначе название книги без хвостового тома/номера/года.
+  static String _smartGroupTitle(Book book) {
+    final series = book.series.trim();
+    if (series.isNotEmpty) return series;
+    final title = book.title.trim();
+    if (title.isEmpty) return 'Без названия';
+    var t = title;
+    // Скобки в конце: (1), [Том 2], (Vol. 3), (2020)
+    t = t.replaceAll(
+      RegExp(
+        r'\s*[\(\[\{]\s*(?:том|vol\.?|volume|v\.?|выпуск|часть|part|book|книга|chapter|ch\.?|глава|№|#)?\s*\d+(?:\s*[-–]\s*\d+)?(?:\s*[-–]\s*\d{4})?\s*[\)\]\}]\s*$',
+        caseSensitive: false,
+      ),
+      '',
+    );
+    // Явный номер после пробела: «Berserk v01», «Том 3», «Chapter 5», «#12»
+    t = t.replaceAll(
+      RegExp(
+        r'\s+(?:том|vol\.?|volume|v\.?|выпуск|часть|part|book|книга|chapter|ch\.?|глава|№|#)\s*\.?\s*\d+(?:\s*[-–]\s*\d+)?\s*$',
+        caseSensitive: false,
+      ),
+      '',
+    );
+    // Номер через разделитель: «Berserk - 001», «Berserk_12», «Berserk: 3»
+    t = t.replaceAll(RegExp(r'\s*[-–—_:]\s*\d{1,4}\s*$'), '');
+    // Номер через пробел: «Berserk 001»
+    t = t.replaceAll(RegExp(r'\s+\d{1,4}\s*$'), '');
+    t = t.replaceAll(RegExp(r'[\s\-–—_:\(\[\{]+$'), '').trim();
+    if (t.isEmpty || t.length < 2) return title;
+    if (RegExp(
+      r'^(?:том|выпуск|часть|глава|книга|chapter|ch|vol|volume|part|book|v)(?:\s|\.|$)',
+      caseSensitive: false,
+    ).hasMatch(t)) {
+      return title;
+    }
+    return t;
+  }
+
+  static String _authorsOf(List<Book> list) {
+    final authors = <String>{};
+    for (final b in list) {
+      final a = b.author.trim();
+      if (a.isNotEmpty) authors.add(a);
+    }
+    return authors.join(', ');
+  }
+
+  String _groupStateKey(String title) => '${_groupMode.name}|$title';
+
   List<_LibraryRow> _buildLibraryRows(List<Book> books) {
     final rows = <_LibraryRow>[];
     if (_groupMode == _LibraryGroupMode.all) {
       for (final b in books) {
         rows.add(_LibraryRow.book(b));
+      }
+      return rows;
+    }
+
+    void addGroup(String title, List<Book> list, {String subtitle = ''}) {
+      rows.add(_LibraryRow.header(title, list.length, subtitle: subtitle));
+      if (_collapsedGroups.contains(_groupStateKey(title))) return;
+      for (final b in list) {
+        rows.add(_LibraryRow.book(b));
+      }
+    }
+
+    if (_groupMode == _LibraryGroupMode.smart) {
+      final groups = <String, List<Book>>{};
+      for (final b in books) {
+        groups.putIfAbsent(_smartGroupTitle(b), () => []).add(b);
+      }
+      final multiKeys = groups.keys
+          .where((k) => groups[k]!.length > 1)
+          .toList()
+        ..sort((a, b) {
+          final c = groups[b]!.length.compareTo(groups[a]!.length);
+          if (c != 0) return c;
+          return _naturalCompare(a, b);
+        });
+      final singles = <Book>[];
+      for (final key in multiKeys) {
+        final list = groups[key]!
+          ..sort((a, b) {
+            final i = a.seriesIndex.compareTo(b.seriesIndex);
+            if (i != 0) return i;
+            return _naturalCompare(a.title, b.title);
+          });
+        addGroup(key, list, subtitle: _authorsOf(list));
+      }
+      for (final key in groups.keys) {
+        if (groups[key]!.length == 1) singles.add(groups[key]!.first);
+      }
+      if (singles.isNotEmpty) {
+        singles.sort((a, b) => _naturalCompare(a.title, b.title));
+        final byLetter = <String, List<Book>>{};
+        for (final b in singles) {
+          final title = b.title.trim();
+          final ch = title.isEmpty ? '#' : title[0].toUpperCase();
+          final isLetter = ch.toLowerCase() != ch.toUpperCase();
+          byLetter.putIfAbsent(isLetter ? ch : '#', () => []).add(b);
+        }
+        final letters = byLetter.keys.toList()
+          ..sort((a, b) {
+            if (a == '#') return 1;
+            if (b == '#') return -1;
+            return a.compareTo(b);
+          });
+        for (final letter in letters) {
+          addGroup('Одиночные: $letter', byLetter[letter]!);
+        }
       }
       return rows;
     }
@@ -1133,28 +1342,20 @@ class _LibraryScreenState extends State<LibraryScreen>
           if (s != 0) return s;
           final i = a.seriesIndex.compareTo(b.seriesIndex);
           if (i != 0) return i;
-          return a.title.toLowerCase().compareTo(b.title.toLowerCase());
+          return _naturalCompare(a.title, b.title);
         });
       } else {
         list.sort((a, b) {
           final i = a.seriesIndex.compareTo(b.seriesIndex);
           if (i != 0) return i;
-          return a.title.toLowerCase().compareTo(b.title.toLowerCase());
+          return _naturalCompare(a.title, b.title);
         });
       }
-      String subtitle = '';
-      if (!isAuthor) {
-        final authors = <String>{};
-        for (final b in list) {
-          final a = b.author.trim();
-          if (a.isNotEmpty) authors.add(a);
-        }
-        subtitle = authors.join(', ');
-      }
-      rows.add(_LibraryRow.header(key, list.length, subtitle: subtitle));
-      for (final b in list) {
-        rows.add(_LibraryRow.book(b));
-      }
+      addGroup(
+        key,
+        list,
+        subtitle: isAuthor ? '' : _authorsOf(list),
+      );
     }
     return rows;
   }
@@ -1212,6 +1413,8 @@ class _LibraryScreenState extends State<LibraryScreen>
                       _groupChip('Авторы', _LibraryGroupMode.author, accent),
                       const SizedBox(width: 6),
                       _groupChip('Циклы', _LibraryGroupMode.series, accent),
+                      const SizedBox(width: 6),
+                      _groupChip('Умные', _LibraryGroupMode.smart, accent),
                     ],
                   ),
                 ),
@@ -1304,7 +1507,7 @@ class _LibraryScreenState extends State<LibraryScreen>
               ),
               const SizedBox(height: 6),
               const Text(
-                'Нажмите «Добавить книгу», чтобы открыть книгу (.pdf, .epub, .fb2, .txt) или комикс (.cbz, .zip)',
+                'Нажмите «Добавить книги» — можно выбрать сразу несколько книг (.pdf, .epub, .fb2, .txt) и комиксов (.cbz, .zip, .cbr, .rar)',
                 textAlign: TextAlign.center,
                 style: TextStyle(color: Color(0xFFA89E93)),
               ),
@@ -1353,61 +1556,79 @@ class _LibraryScreenState extends State<LibraryScreen>
   }
 
   Widget _buildGroupHeader(_LibraryRow row, Color accent) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(4, 12, 4, 6),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: [
-          Container(
-            width: 3,
-            height: row.subtitle.isEmpty ? 18 : 30,
-            decoration: BoxDecoration(
-              color: accent,
-              borderRadius: BorderRadius.circular(2),
+    final collapsed = _collapsedGroups.contains(_groupStateKey(row.title));
+    return InkWell(
+      borderRadius: BorderRadius.circular(10),
+      onTap: () {
+        setState(() {
+          final key = _groupStateKey(row.title);
+          if (!_collapsedGroups.add(key)) _collapsedGroups.remove(key);
+        });
+      },
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(4, 12, 4, 6),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            Container(
+              width: 3,
+              height: row.subtitle.isEmpty ? 18 : 30,
+              decoration: BoxDecoration(
+                color: accent,
+                borderRadius: BorderRadius.circular(2),
+              ),
             ),
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  row.title,
-                  style: const TextStyle(
-                    fontSize: 14.5,
-                    fontWeight: FontWeight.w700,
-                    color: Color(0xFFF3ECE4),
-                  ),
-                ),
-                if (row.subtitle.isNotEmpty)
+            const SizedBox(width: 8),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
                   Text(
-                    row.subtitle,
+                    row.title,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
-                      fontSize: 11.5,
-                      color: Color(0xFFA89E93),
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w700,
+                      color: Color(0xFFF3ECE4),
                     ),
                   ),
-              ],
-            ),
-          ),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-            decoration: BoxDecoration(
-              color: accent.withOpacity(0.14),
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Text(
-              '${row.count}',
-              style: TextStyle(
-                fontSize: 11,
-                fontWeight: FontWeight.w700,
-                color: accent,
+                  if (row.subtitle.isNotEmpty)
+                    Text(
+                      row.subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: Color(0xFFA89E93),
+                      ),
+                    ),
+                ],
               ),
             ),
-          ),
-        ],
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+              decoration: BoxDecoration(
+                color: accent.withOpacity(0.14),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Text(
+                '${row.count}',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  color: accent,
+                ),
+              ),
+            ),
+            const SizedBox(width: 4),
+            Icon(
+              collapsed ? Icons.chevron_right : Icons.expand_more,
+              size: 20,
+              color: const Color(0xFFA89E93),
+            ),
+          ],
+        ),
       ),
     );
   }
