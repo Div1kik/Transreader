@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'db/book_database.dart';
 import 'models/book_models.dart';
 import 'models/reader_theme_settings.dart';
+import 'screens/collection_browse_screen.dart';
 import 'screens/comic_reader_screen.dart';
 import 'screens/reader_screen.dart';
 import 'screens/settings_screen.dart';
@@ -707,6 +708,21 @@ class _LibraryScreenState extends State<LibraryScreen>
       _queueController.updateSettings(updated);
       setState(() => _settings = updated);
     }
+    await _reloadAll();
+  }
+
+  Future<void> _openDirectionCollection(_LibraryDirection dir) async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => CollectionBrowseScreen(
+          title: dir.title,
+          subtitle: dir.subtitle,
+          books: dir.books,
+          accentColor: dir.accent,
+          onOpenBook: _openBook,
+        ),
+      ),
+    );
     await _reloadAll();
   }
 
@@ -1722,6 +1738,7 @@ class _LibraryScreenState extends State<LibraryScreen>
                   activeIndex: activeIndex,
                   accent: accent,
                   onChanged: (i) => setState(() => _directionIndex = i),
+                  onOpen: () => _openDirectionCollection(active),
                   coverBuilder: (book) => _buildBookCoverCard(book, accent),
                 ),
                 const SizedBox(height: 10),
@@ -2211,6 +2228,7 @@ class _DirectionDeck extends StatefulWidget {
   final int activeIndex;
   final Color accent;
   final ValueChanged<int> onChanged;
+  final VoidCallback onOpen;
   final Widget Function(Book book) coverBuilder;
 
   const _DirectionDeck({
@@ -2219,6 +2237,7 @@ class _DirectionDeck extends StatefulWidget {
     required this.activeIndex,
     required this.accent,
     required this.onChanged,
+    required this.onOpen,
     required this.coverBuilder,
   });
 
@@ -2229,6 +2248,7 @@ class _DirectionDeck extends StatefulWidget {
 class _DirectionDeckState extends State<_DirectionDeck>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
+  final ValueNotifier<double> _dragOffset = ValueNotifier<double>(0.0);
   bool _animating = false;
   int _targetIndex = 0;
 
@@ -2259,15 +2279,16 @@ class _DirectionDeckState extends State<_DirectionDeck>
   @override
   void dispose() {
     _controller.dispose();
+    _dragOffset.dispose();
     super.dispose();
   }
 
-  void _shuffle() {
+  void _shuffle({bool forward = true}) {
     if (_animating || _controller.isAnimating) return;
     final n = widget.directions.length;
     if (n < 2) return;
     final current = widget.activeIndex.clamp(0, n - 1).toInt();
-    _targetIndex = (current + 1) % n;
+    _targetIndex = forward ? (current + 1) % n : (current - 1 + n) % n;
     _animating = true;
     _controller.forward(from: 0);
   }
@@ -2338,7 +2359,27 @@ class _DirectionDeckState extends State<_DirectionDeck>
         const SizedBox(height: 8),
         GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTap: canShuffle ? _shuffle : null,
+          onTap: widget.onOpen,
+          onHorizontalDragStart: (_) {
+            if (!_animating) _dragOffset.value = 0;
+          },
+          onHorizontalDragUpdate: (details) {
+            if (_animating || !canShuffle) return;
+            _dragOffset.value = (_dragOffset.value + details.delta.dx)
+                .clamp(-220.0, 220.0);
+          },
+          onHorizontalDragEnd: (details) {
+            final dx = _dragOffset.value;
+            final vx = details.velocity.pixelsPerSecond.dx;
+            _dragOffset.value = 0;
+            if (_animating || !canShuffle) return;
+            if (dx < -36 || vx < -350) {
+              _shuffle(forward: true);
+            } else if (dx > 36 || vx > 350) {
+              _shuffle(forward: false);
+            }
+          },
+          onHorizontalDragCancel: () => _dragOffset.value = 0,
           child: SizedBox(
             height: 196,
             child: LayoutBuilder(
@@ -2346,10 +2387,12 @@ class _DirectionDeckState extends State<_DirectionDeck>
                 final cardW = math.min(c.maxWidth - 28, 340.0);
                 const cardH = 176.0;
                 return AnimatedBuilder(
-                  animation: _controller,
+                  animation: Listenable.merge([_controller, _dragOffset]),
                   builder: (context, _) {
                     final p = _controller.value;
                     final animating = _animating && canShuffle;
+                    final drag =
+                        (_dragOffset.value / cardW).clamp(-1.0, 1.0);
                     final out = animating
                         ? Curves.easeInCubic
                             .transform((p / 0.62).clamp(0.0, 1.0))
@@ -2373,8 +2416,8 @@ class _DirectionDeckState extends State<_DirectionDeck>
                         scale = animating ? 1 - 0.07 * out : 1.0;
                         dy = animating ? -8 * out : 0.0;
                         darkness = 0.0;
-                        tx = out * (cardW * 1.15);
-                        rot = out * 0.14;
+                        tx = out * (cardW * 1.15) + drag * cardW * 0.42;
+                        rot = out * 0.14 + drag * 0.09;
                         opacity = 1 - 0.15 * out;
                       } else {
                         final eff = animating
@@ -2472,6 +2515,11 @@ class _DirectionDeckState extends State<_DirectionDeck>
               onPressed: canShuffle && !_animating ? _shuffle : null,
               icon: const Icon(Icons.shuffle_rounded, size: 16),
               label: const Text('Перемешать'),
+            ),
+            TextButton.icon(
+              onPressed: widget.onOpen,
+              icon: const Icon(Icons.grid_view_rounded, size: 16),
+              label: const Text('Открыть'),
             ),
           ],
         ),
