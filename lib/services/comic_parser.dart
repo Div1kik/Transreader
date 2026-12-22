@@ -128,10 +128,8 @@ class ComicParser {
     try {
       if (isRar) {
         // CBR/RAR (RAR4 и RAR5) читаем чистым Dart-декодером koni_rar.
-        final archive = await koni.Archive.openBytes(
-          bytes,
-          format: const koni.RarFormat(),
-        );
+        // Формат определяется по сигнатуре (builtInFormats содержит RAR).
+        final archive = await koni.Archive.openBytes(bytes);
         rarArchive = archive;
         imageEntries = [
           for (final f in archive.files)
