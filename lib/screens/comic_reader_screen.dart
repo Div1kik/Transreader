@@ -74,6 +74,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   bool _autoErrorShown = false;
   int? _queueStreamPage;
   bool _queueWasActiveForBook = false;
+  OverlayEntry? _bubbleEntry;
 
   ComicTranslationQueue get _queue => ComicTranslationQueue.instance;
   ComicQueueState get _queueState => _queue.state;
@@ -108,6 +109,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     _saveDebounce?.cancel();
     _saveProgressNow();
     BookDatabase.instance.createAutoBackup(force: true);
+    _removeBubbleOverlay();
     _galleryController?.dispose();
     _verticalController.dispose();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
@@ -852,11 +854,12 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
           child: SizedBox(
             width: viewportSize.width,
             height: viewportSize.height,
-            child: _PageFlip(
+            child: _PageSlide(
               controller: _galleryController!,
               index: index,
               rtl: _rtl,
               enabled: !_isZoomed,
+              width: viewportSize.width,
               child: _buildSpreadContent(spreadPages),
             ),
           ),
@@ -997,35 +1000,36 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     return _ComicPageCanvas(
       page: page,
       showTranslation: _translationVisible,
-      onRegionTap: (region) => _openEnlargedRegion(region),
+      onRegionTap: (region, rect) => _openEnlargedRegion(region, rect),
     );
   }
 
-  /// Тап по переведённому «облачку» — показываем его крупно по центру.
-  void _openEnlargedRegion(ComicTextRegion region) {
+  /// Тап по переведённому «облачку» — оно «вылетает» из своего места
+  /// и увеличивается до читаемой карточки по центру экрана.
+  void _openEnlargedRegion(ComicTextRegion region, Rect originRect) {
     if (!region.hasTranslation) return;
-    showGeneralDialog(
-      context: context,
-      barrierDismissible: true,
-      barrierLabel: 'Закрыть',
-      barrierColor: Colors.black.withOpacity(0.72),
-      transitionDuration: const Duration(milliseconds: 220),
-      pageBuilder: (ctx, _, __) => _EnlargedBubble(region: region),
-      transitionBuilder: (ctx, animation, _, child) {
-        final scale = CurvedAnimation(
-          parent: animation,
-          curve: Curves.easeOutBack,
-          reverseCurve: Curves.easeInCubic,
-        );
-        return FadeTransition(
-          opacity: animation,
-          child: ScaleTransition(
-            scale: Tween<double>(begin: 0.55, end: 1.0).animate(scale),
-            child: child,
-          ),
-        );
-      },
+    _removeBubbleOverlay();
+    final overlay = Overlay.of(context, rootOverlay: true);
+    late final OverlayEntry entry;
+    entry = OverlayEntry(
+      builder: (_) => _EnlargedBubbleOverlay(
+        region: region,
+        originRect: originRect,
+        onClosed: () {
+          if (_bubbleEntry == entry) _bubbleEntry = null;
+          entry.remove();
+        },
+      ),
     );
+    _bubbleEntry = entry;
+    overlay.insert(entry);
+  }
+
+  void _removeBubbleOverlay() {
+    final entry = _bubbleEntry;
+    if (entry == null) return;
+    _bubbleEntry = null;
+    if (entry.mounted) entry.remove();
   }
 
   // ---------------------------------------------------------------------------
@@ -2094,7 +2098,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
 class _ComicPageCanvas extends StatelessWidget {
   final ComicPage page;
   final bool showTranslation;
-  final void Function(ComicTextRegion region)? onRegionTap;
+  final void Function(ComicTextRegion region, Rect globalRect)? onRegionTap;
 
   const _ComicPageCanvas({
     required this.page,
@@ -2162,39 +2166,48 @@ class _ComicPageCanvas extends StatelessWidget {
       top: top,
       width: width,
       height: height,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: () => onRegionTap?.call(region),
-        child: Container(
-          padding: EdgeInsets.symmetric(
-            horizontal: width * 0.045,
-            vertical: height * 0.04,
-          ),
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: Color(region.bgColor),
-            borderRadius: BorderRadius.circular(radius),
-          ),
-          child: LayoutBuilder(
-            builder: (ctx, rc) {
-              return FittedBox(
-                fit: BoxFit.scaleDown,
-                alignment: Alignment.center,
-                child: SizedBox(
-                  width: rc.maxWidth,
-                  child: Text(
-                    text,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      color: Color(region.textColor),
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600,
-                      height: 1.12,
+      child: Builder(
+        builder: (bubbleCtx) => GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () {
+            Rect rect = Rect.fromLTWH(left, top, width, height);
+            final box = bubbleCtx.findRenderObject();
+            if (box is RenderBox && box.hasSize) {
+              rect = box.localToGlobal(Offset.zero) & box.size;
+            }
+            onRegionTap?.call(region, rect);
+          },
+          child: Container(
+            padding: EdgeInsets.symmetric(
+              horizontal: width * 0.045,
+              vertical: height * 0.04,
+            ),
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: Color(region.bgColor),
+              borderRadius: BorderRadius.circular(radius),
+            ),
+            child: LayoutBuilder(
+              builder: (ctx, rc) {
+                return FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.center,
+                  child: SizedBox(
+                    width: rc.maxWidth,
+                    child: Text(
+                      text,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: Color(region.textColor),
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                        height: 1.12,
+                      ),
                     ),
                   ),
-                ),
-              );
-            },
+                );
+              },
+            ),
           ),
         ),
       ),
@@ -2202,20 +2215,22 @@ class _ComicPageCanvas extends StatelessWidget {
   }
 }
 
-/// 3D-«перелистывание» страницы: страница поворачивается вокруг корешка
-/// (левого края для LTR, правого для RTL) с лёгкой перспективой и тенью.
-class _PageFlip extends StatelessWidget {
+/// Перелистывание «страница поверх страницы»: верхняя страница уезжает
+/// с тенью, нижняя остаётся на месте, чуть уменьшается и затемняется.
+class _PageSlide extends StatelessWidget {
   final PageController controller;
   final int index;
   final bool rtl;
   final bool enabled;
+  final double width;
   final Widget child;
 
-  const _PageFlip({
+  const _PageSlide({
     required this.controller,
     required this.index,
     required this.rtl,
     required this.enabled,
+    required this.width,
     required this.child,
   });
 
@@ -2231,20 +2246,43 @@ class _PageFlip extends StatelessWidget {
         if (page == null) return child!;
         final delta = (index - page).clamp(-1.0, 1.0);
         if (delta.abs() < 0.001) return child!;
-        final angle = delta * (math.pi / 2) * 0.92;
-        final transform = Matrix4.identity()
-          ..setEntry(3, 2, 0.0016)
-          ..rotateY(angle);
-        return Transform(
-          alignment: rtl ? Alignment.centerRight : Alignment.centerLeft,
-          transform: transform,
+
+        if (delta <= 0) {
+          // Нижняя страница: гасим сдвиг PageView, чтобы она стояла на месте,
+          // пока верхняя перелистывается поверх неё.
+          final t = delta.abs();
+          final dx = rtl ? delta * width : -delta * width;
+          return Transform.translate(
+            offset: Offset(dx, 0),
+            child: Transform.scale(
+              scale: 1 - 0.045 * t,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  child!,
+                  IgnorePointer(
+                    child: ColoredBox(
+                      color: Colors.black.withOpacity(0.24 * t),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        }
+
+        // Верхняя (перелистываемая) страница: лёгкий масштаб и тень,
+        // падающая на нижнюю страницу.
+        final t = delta.clamp(0.0, 1.0);
+        return Transform.scale(
+          scale: 0.96 + 0.04 * (1 - t),
           child: DecoratedBox(
             decoration: BoxDecoration(
               boxShadow: [
                 BoxShadow(
-                  color: Colors.black.withOpacity(0.55 * delta.abs()),
-                  blurRadius: 28,
-                  spreadRadius: 2,
+                  color: Colors.black.withOpacity(0.6 * t),
+                  blurRadius: 32,
+                  spreadRadius: 1,
                 ),
               ],
             ),
@@ -2256,18 +2294,52 @@ class _PageFlip extends StatelessWidget {
   }
 }
 
-/// Увеличенное «облачко» перевода, открывается по тапу на странице.
-class _EnlargedBubble extends StatefulWidget {
+/// Увеличенное «облачко»: вылетает из места нажатого пузыря и плавно
+/// занимает центр экрана. Тап мимо карточки — закрыть.
+class _EnlargedBubbleOverlay extends StatefulWidget {
   final ComicTextRegion region;
+  final Rect originRect;
+  final VoidCallback onClosed;
 
-  const _EnlargedBubble({required this.region});
+  const _EnlargedBubbleOverlay({
+    required this.region,
+    required this.originRect,
+    required this.onClosed,
+  });
 
   @override
-  State<_EnlargedBubble> createState() => _EnlargedBubbleState();
+  State<_EnlargedBubbleOverlay> createState() =>
+      _EnlargedBubbleOverlayState();
 }
 
-class _EnlargedBubbleState extends State<_EnlargedBubble> {
+class _EnlargedBubbleOverlayState extends State<_EnlargedBubbleOverlay>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
   bool _showOriginal = false;
+  bool _closing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 260),
+    )..forward();
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _close() {
+    if (_closing) return;
+    _closing = true;
+    _controller.reverse().whenComplete(() {
+      if (mounted) widget.onClosed();
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -2280,75 +2352,127 @@ class _EnlargedBubbleState extends State<_EnlargedBubble> {
     final canToggle = region.sourceText.trim().isNotEmpty &&
         region.sourceText.trim() != region.translatedText.trim();
     final size = MediaQuery.of(context).size;
+    final cardMaxW = math.min(size.width * 0.9, 520.0);
 
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 40),
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: () {},
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-              maxWidth: math.min(size.width * 0.9, 520.0),
-              maxHeight: size.height * 0.72,
-            ),
-            child: Container(
-              padding: const EdgeInsets.fromLTRB(22, 22, 22, 16),
-              decoration: BoxDecoration(
-                color: bg,
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(color: fg.withOpacity(0.12), width: 1.5),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withOpacity(0.55),
-                    blurRadius: 32,
-                    offset: const Offset(0, 14),
+    return Material(
+      type: MaterialType.transparency,
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: _close,
+              child: AnimatedBuilder(
+                animation: _controller,
+                builder: (context, _) => ColoredBox(
+                  color: Colors.black.withOpacity(
+                    0.72 * Curves.easeOut.transform(_controller.value),
                   ),
-                ],
+                ),
               ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Flexible(
-                    child: SingleChildScrollView(
-                      child: Text(
-                        text,
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          color: fg,
-                          fontSize: fontSize,
-                          fontWeight: FontWeight.w600,
-                          height: 1.28,
+            ),
+          ),
+          Positioned.fill(
+            child: AnimatedBuilder(
+              animation: _controller,
+              builder: (context, child) {
+                final t = Curves.easeOutCubic.transform(_controller.value);
+                final origin = widget.originRect;
+                final grow = (origin.width / cardMaxW).clamp(0.12, 0.9);
+                final scale = grow + (1 - grow) * t;
+                final dx = (origin.center.dx - size.width / 2) * (1 - t);
+                final dy = (origin.center.dy - size.height / 2) * (1 - t);
+                return Opacity(
+                  opacity: (0.35 + 0.65 * t).clamp(0.0, 1.0),
+                  child: Transform.translate(
+                    offset: Offset(dx, dy),
+                    child: Transform.scale(scale: scale, child: child),
+                  ),
+                );
+              },
+              child: Center(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 20,
+                    vertical: 40,
+                  ),
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () {},
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: cardMaxW,
+                        maxHeight: size.height * 0.72,
+                      ),
+                      child: Container(
+                        padding: const EdgeInsets.fromLTRB(22, 22, 22, 16),
+                        decoration: BoxDecoration(
+                          color: bg,
+                          borderRadius: BorderRadius.circular(20),
+                          border: Border.all(
+                            color: fg.withOpacity(0.12),
+                            width: 1.5,
+                          ),
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withOpacity(0.55),
+                              blurRadius: 32,
+                              offset: const Offset(0, 14),
+                            ),
+                          ],
+                        ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Flexible(
+                              child: SingleChildScrollView(
+                                child: Text(
+                                  text,
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    color: fg,
+                                    fontSize: fontSize,
+                                    fontWeight: FontWeight.w600,
+                                    height: 1.28,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            if (canToggle) ...[
+                              const SizedBox(height: 14),
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  _BubbleToggleChip(
+                                    label: 'Перевод',
+                                    selected: !_showOriginal,
+                                    color: fg,
+                                    onTap: () => setState(
+                                      () => _showOriginal = false,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  _BubbleToggleChip(
+                                    label: 'Оригинал',
+                                    selected: _showOriginal,
+                                    color: fg,
+                                    onTap: () => setState(
+                                      () => _showOriginal = true,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ],
                         ),
                       ),
                     ),
                   ),
-                  if (canToggle) ...[
-                    const SizedBox(height: 14),
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        _BubbleToggleChip(
-                          label: 'Перевод',
-                          selected: !_showOriginal,
-                          color: fg,
-                          onTap: () => setState(() => _showOriginal = false),
-                        ),
-                        const SizedBox(width: 8),
-                        _BubbleToggleChip(
-                          label: 'Оригинал',
-                          selected: _showOriginal,
-                          color: fg,
-                          onTap: () => setState(() => _showOriginal = true),
-                        ),
-                      ],
-                    ),
-                  ],
-                ],
+                ),
               ),
             ),
           ),
-        ),
+        ],
       ),
     );
   }
