@@ -440,12 +440,14 @@ jobs:
           src = open(gradle, encoding='utf-8').read()
           # Плагин 1.4.1 пинит compileSdkVersion 33, и release-сборка падает
           # на checkReleaseAarMetadata (AndroidX требует 34+).
+          # Шаг идемпотентный: pub-cache на раннере может пережить прошлый запуск,
+          # и тогда в файле уже стоит 36.
+          if not re.search(r'(compileSdkVersion|compileSdk)\s+\d+', src):
+              raise SystemExit('compileSdk not found in ' + gradle + '\n' + src[:1500])
           out = re.sub(r'compileSdkVersion\s+\d+', 'compileSdkVersion 36', src)
           out = re.sub(r'\bcompileSdk\s+\d+', 'compileSdk 36', out)
-          if out == src:
-              raise SystemExit('compileSdk not found in ' + gradle + '\n' + src[:1500])
           open(gradle, 'w', encoding='utf-8').write(out)
-          print('Patched compileSdk to 36')
+          print('compileSdk patched to 36' if out != src else 'compileSdk already 36')
           PY
 
       - name: Configure AndroidManifest (Name, Internet, Impeller)
