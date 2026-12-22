@@ -473,6 +473,17 @@ class _LibraryScreenState extends State<LibraryScreen>
         ComicParser.isComicFileName(lowerName);
   }
 
+  static String _formatBytes(int bytes) {
+    if (bytes >= 1024 * 1024 * 1024) {
+      return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(1)} ГБ';
+    }
+    if (bytes >= 1024 * 1024) {
+      return '${(bytes / (1024 * 1024)).round()} МБ';
+    }
+    if (bytes >= 1024) return '${(bytes / 1024).round()} КБ';
+    return '$bytes Б';
+  }
+
   Future<void> _importBook() async {
     try {
       final result = await FilePicker.platform.pickFiles(
@@ -500,6 +511,35 @@ class _LibraryScreenState extends State<LibraryScreen>
       }
 
       final total = supported.length;
+      const bigWarnBytes = 250 * 1024 * 1024;
+      final totalBytes = supported.fold<int>(0, (sum, f) => sum + f.size);
+      if (totalBytes >= bigWarnBytes) {
+        if (!mounted) return;
+        final proceed = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Большие файлы'),
+            content: Text(
+              'Выбрано файлов: $total (${_formatBytes(totalBytes)}).\n\n'
+              'Импорт больших архивов может занять несколько минут и потребовать '
+              'примерно ${_formatBytes(totalBytes * 2)} свободного места '
+              '(копия файла и распакованные страницы). Продолжить?',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(false),
+                child: const Text('Отмена'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(ctx).pop(true),
+                child: const Text('Импортировать'),
+              ),
+            ],
+          ),
+        );
+        if (proceed != true) return;
+      }
+
       setState(() {
         _importing = true;
         _importStatusText = total == 1
@@ -522,6 +562,9 @@ class _LibraryScreenState extends State<LibraryScreen>
           });
         }
         try {
+          if (file.size > 1024 * 1024 * 1024) {
+            throw Exception('файл слишком большой (максимум 1 ГБ)');
+          }
           // Микросекунды + индекс, чтобы id не совпал при быстром импорте подряд.
           final bookId =
               '${DateTime.now().microsecondsSinceEpoch}${i % 100}';
