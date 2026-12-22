@@ -58,7 +58,6 @@ class _LoadedNeuralModel {
   final int padId;
   final Set<int> badWordIds;
   final String encoderOutputName;
-  final String decoderOutputName;
   final OrtRunOptions _runOptions = OrtRunOptions();
 
   _LoadedNeuralModel({
@@ -71,19 +70,22 @@ class _LoadedNeuralModel {
     required this.padId,
     required this.badWordIds,
     required this.encoderOutputName,
-    required this.decoderOutputName,
   });
 
   Future<List<OrtValue?>> _run(
     OrtSession session,
     Map<String, OrtValue> inputs,
-    String outputName,
+    List<String> outputNames,
   ) async {
-    final future = session.runAsync(_runOptions, inputs, [outputName]);
+    final future = session.runAsync(_runOptions, inputs, outputNames);
     if (future == null) return const [];
     return future;
   }
 
+  /// Декодирует текст с использованием KV-кэша (decoder_model_merged),
+  /// чтобы на каждом шаге прогонять только один новый токен, а не всю
+  /// последовательность заново. Длинные абзацы режутся на предложения
+  /// в [NeuralTranslatorService.translate], поэтому здесь вход уже короткий.
   Future<String> translate(
     String text, {
     void Function(String status)? onStatus,
@@ -101,8 +103,11 @@ class _LoadedNeuralModel {
     );
 
     OrtValue? encoderHidden;
+    final dummyPast = <OrtValue>[];
+    final encoderPast = <OrtValue>[];
+    var decoderPast = <OrtValue>[];
     try {
-      onStatus?.call('Нейроперевод: кодирование...');
+      onStatus?.call('Оф.ИИ: кодирование текста...');
       final encInputs = <String, OrtValue>{};
       for (final name in encoder.inputNames) {
         if (name == 'input_ids') {
@@ -112,58 +117,152 @@ class _LoadedNeuralModel {
         }
       }
       final encOutputs =
-          await _run(encoder, encInputs, encoderOutputName);
+          await _run(encoder, encInputs, [encoderOutputName]);
       if (encOutputs.isEmpty || encOutputs.first == null) {
         throw Exception('ONNX encoder не вернул выходной тензор');
       }
       encoderHidden = encOutputs.first!;
 
-      final decoderIds = <int>[decoderStartId];
-      final generated = <int>[];
-      final maxNewTokens = (seqLen * 3 + 16).clamp(16, 320);
-      int step = 0;
+      if (!decoder.inputNames.contains('use_cache_branch')) {
+        throw Exception(
+          'Файл модели декодера устарел. Удалите модель в настройках '
+          'и скачайте её заново.',
+        );
+      }
 
-      while (step < maxNewTokens) {
+      final outputNames = decoder.outputNames;
+      final logitsName = outputNames.firstWhere(
+        (n) => n == 'logits',
+        orElse: () => outputNames.isNotEmpty ? outputNames.first : 'logits',
+      );
+      final presentNames =
+          outputNames.where((n) => n.startsWith('present.')).toList();
+      final requestNames = <String>[logitsName, ...presentNames];
+
+      final dummyByKey = <String, OrtValue>{};
+      for (final name in decoder.inputNames) {
+        if (!name.startsWith('past_key_values.')) continue;
+        final t = OrtValueTensor.createTensorWithDataList(
+          Float32List(8 * 64),
+          [1, 8, 1, 64],
+        );
+        dummyByKey[name] = t;
+        dummyPast.add(t);
+      }
+
+      final decoderCache = <String, OrtValue>{};
+      final encoderCache = <String, OrtValue>{};
+      final generated = <int>[];
+      final maxNewTokens = (seqLen * 3 + 16).clamp(16, 256);
+      int lastToken = decoderStartId;
+      bool firstStep = true;
+      int repeatStreak = 0;
+
+      while (generated.length < maxNewTokens) {
         onStatus?.call(
-          'Нейроперевод: ${generated.length} из ~$maxNewTokens токенов',
+          'Оф.ИИ: ${generated.length} из ~$maxNewTokens токенов',
         );
-        final decInput = OrtValueTensor.createTensorWithDataList(
-          List<int>.from(decoderIds),
-          [1, decoderIds.length],
+        final tokenTensor = OrtValueTensor.createTensorWithDataList(
+          <int>[lastToken],
+          [1, 1],
         );
+        final useCacheTensor = OrtValueTensor.createTensorWithDataList(
+          <bool>[!firstStep],
+          [1],
+        );
+        OrtValue? logitsOut;
+        List<OrtValue?> presentOuts = const [];
         try {
           final decInputs = <String, OrtValue>{};
           for (final name in decoder.inputNames) {
             if (name == 'input_ids') {
-              decInputs[name] = decInput;
+              decInputs[name] = tokenTensor;
             } else if (name == 'encoder_hidden_states') {
               decInputs[name] = encoderHidden;
             } else if (name == 'encoder_attention_mask') {
               decInputs[name] = maskTensor;
+            } else if (name == 'use_cache_branch') {
+              decInputs[name] = useCacheTensor;
+            } else if (name.startsWith('past_key_values.')) {
+              final cached = encoderCache[name] ?? decoderCache[name];
+              if (firstStep) {
+                decInputs[name] = dummyByKey[name]!;
+              } else if (cached != null) {
+                decInputs[name] = cached;
+              }
             }
           }
-          final decOutputs =
-              await _run(decoder, decInputs, decoderOutputName);
+          final decOutputs = await _run(decoder, decInputs, requestNames);
           if (decOutputs.isEmpty || decOutputs.first == null) {
             throw Exception('ONNX decoder не вернул логиты');
           }
-          final logitsOut = decOutputs.first!;
-          int next;
-          try {
-            next = _argmaxLogits(logitsOut);
-          } finally {
-            logitsOut.release();
-            for (final extra in decOutputs.skip(1)) {
-              extra?.release();
+          logitsOut = decOutputs.first;
+          presentOuts = decOutputs.skip(1).toList();
+        } finally {
+          tokenTensor.release();
+          useCacheTensor.release();
+        }
+
+        int next;
+        final logitsValue = logitsOut!;
+        try {
+          next = _argmaxLogits(logitsValue);
+        } finally {
+          logitsValue.release();
+        }
+
+        if (firstStep) {
+          for (final t in dummyPast) {
+            try {
+              t.release();
+            } catch (_) {}
+          }
+          dummyPast.clear();
+        }
+
+        // Обновляем кэш декодера. Кросс-внимание (encoder.*) считается один
+        // раз на первом шаге и дальше переиспользуется как есть; повторные
+        // выходы present.*.encoder.* из закэшированной ветки невалидны.
+        final newDecoderCache = <String, OrtValue>{};
+        for (int i = 0; i < presentNames.length; i++) {
+          if (i >= presentOuts.length) break;
+          final val = presentOuts[i];
+          if (val == null) continue;
+          final outName = presentNames[i];
+          final pastKey = outName.replaceFirst('present.', 'past_key_values.');
+          if (outName.contains('.decoder.')) {
+            newDecoderCache[pastKey] = val;
+          } else {
+            if (firstStep) {
+              encoderCache[pastKey] = val;
+              encoderPast.add(val);
+            } else {
+              try {
+                val.release();
+              } catch (_) {}
             }
           }
-          if (next == eosId) break;
-          generated.add(next);
-          decoderIds.add(next);
-          step++;
-        } finally {
-          decInput.release();
         }
+        for (final old in decoderPast) {
+          try {
+            old.release();
+          } catch (_) {}
+        }
+        decoderCache
+          ..clear()
+          ..addAll(newDecoderCache);
+        decoderPast = newDecoderCache.values.toList();
+        firstStep = false;
+
+        if (next == eosId) break;
+        generated.add(next);
+        if (next == lastToken) {
+          repeatStreak++;
+          if (repeatStreak >= 8) break;
+        } else {
+          repeatStreak = 0;
+        }
+        lastToken = next;
       }
 
       return tokenizer.decode(generated);
@@ -171,6 +270,21 @@ class _LoadedNeuralModel {
       try {
         encoderHidden?.release();
       } catch (_) {}
+      for (final t in dummyPast) {
+        try {
+          t.release();
+        } catch (_) {}
+      }
+      for (final t in encoderPast) {
+        try {
+          t.release();
+        } catch (_) {}
+      }
+      for (final t in decoderPast) {
+        try {
+          t.release();
+        } catch (_) {}
+      }
       inputTensor.release();
       maskTensor.release();
     }
@@ -302,7 +416,7 @@ class NeuralTranslatorService {
       targetCode: 'ru',
       title: 'Английский → Русский',
       sourceLanguageName: 'English',
-      approxBytes: 49200000 + 55800000 + 7200000,
+      approxBytes: 51628446 + 58931576 + 7200000,
     ),
     NeuralModelInfo(
       id: 'opus-mt-ru-en',
@@ -310,7 +424,7 @@ class NeuralTranslatorService {
       targetCode: 'en',
       title: 'Русский → Английский',
       sourceLanguageName: 'Russian',
-      approxBytes: 49200000 + 55800000 + 7200000,
+      approxBytes: 51628446 + 58931576 + 7200000,
     ),
   ];
 
@@ -323,12 +437,12 @@ class NeuralTranslatorService {
     _ModelFileSpec(
       'onnx/encoder_model_quantized.onnx',
       'encoder_model.onnx',
-      49200000,
+      51628446,
     ),
     _ModelFileSpec(
-      'onnx/decoder_model_quantized.onnx',
-      'decoder_model.onnx',
-      55800000,
+      'onnx/decoder_model_merged_quantized.onnx',
+      'decoder_model_merged.onnx',
+      58931576,
     ),
     _ModelFileSpec('tokenizer.json', 'tokenizer.json', 7200000),
     _ModelFileSpec('generation_config.json', 'generation_config.json', 400),
@@ -480,6 +594,14 @@ class NeuralTranslatorService {
         doneBytes += spec.approxBytes;
       }
       onProgress?.call(1.0, 'Готово');
+      // Удаляем старый декодер без KV-кэша (decoder_model.onnx), чтобы
+      // не занимать лишние ~56 МБ после обновления модели.
+      final legacyDecoder = File(p.join(dir.path, 'decoder_model.onnx'));
+      if (await legacyDecoder.exists()) {
+        try {
+          await legacyDecoder.delete();
+        } catch (_) {}
+      }
       // Проверяем, что токенизатор корректно читается.
       final tokenizerFile = File(p.join(dir.path, 'tokenizer.json'));
       final json =
@@ -505,9 +627,10 @@ class NeuralTranslatorService {
 
     final dir = await _modelDir(info.id);
     final tokenizerFile = File(p.join(dir.path, 'tokenizer.json'));
-    if (!await tokenizerFile.exists()) {
+    final decoderFile = File(p.join(dir.path, 'decoder_model_merged.onnx'));
+    if (!await tokenizerFile.exists() || !await decoderFile.exists()) {
       throw Exception(
-        'Нейромодель «${info.title}» не скачана. Откройте Настройки → Офлайн-нейроперевод.',
+        'Нейромодель «${info.title}» не скачана или устарела. Откройте Настройки → Офлайн-нейроперевод и скачайте модель.',
       );
     }
     final tokJson =
@@ -555,10 +678,7 @@ class NeuralTranslatorService {
       File(p.join(dir.path, 'encoder_model.onnx')),
       options,
     );
-    final decoder = OrtSession.fromFile(
-      File(p.join(dir.path, 'decoder_model.onnx')),
-      options,
-    );
+    final decoder = OrtSession.fromFile(decoderFile, options);
     final loaded = _LoadedNeuralModel(
       info: info,
       encoder: encoder,
@@ -571,8 +691,6 @@ class NeuralTranslatorService {
       encoderOutputName: encoder.outputNames.isNotEmpty
           ? encoder.outputNames.first
           : 'last_hidden_state',
-      decoderOutputName:
-          decoder.outputNames.isNotEmpty ? decoder.outputNames.first : 'logits',
     );
     _loaded[info.id] = loaded;
     return loaded;
@@ -593,7 +711,66 @@ class NeuralTranslatorService {
       );
     }
     final loaded = await _getLoaded(info);
-    return loaded.translate(text.trim(), onStatus: onStatus);
+    final chunks = _splitIntoChunks(text.trim());
+    if (chunks.length == 1) {
+      return loaded.translate(chunks.first, onStatus: onStatus);
+    }
+    final parts = <String>[];
+    for (int i = 0; i < chunks.length; i++) {
+      onStatus?.call('Оф.ИИ: фрагмент ${i + 1}/${chunks.length}');
+      final part = await loaded.translate(chunks[i], onStatus: onStatus);
+      final trimmed = part.trim();
+      if (trimmed.isNotEmpty) parts.add(trimmed);
+    }
+    return parts.join(' ');
+  }
+
+  /// Режет длинный абзац на предложения/фрагменты до ~240 символов.
+  /// MarianMT обучен на уровне предложений, а короткий вход заметно
+  /// сокращает число шагов декодера и время перевода на телефоне.
+  static List<String> _splitIntoChunks(String text, {int maxChars = 240}) {
+    final clean = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (clean.length <= maxChars) return [clean];
+
+    final sentenceRe =
+        RegExp(r'[^.!?…]+[.!?…]+["»”’)\]]*\s*|[^.!?…]+$');
+    final sentences = sentenceRe
+        .allMatches(clean)
+        .map((m) => m.group(0)!.trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
+
+    final chunks = <String>[];
+    final buffer = StringBuffer();
+
+    void flush() {
+      final s = buffer.toString().trim();
+      if (s.isNotEmpty) chunks.add(s);
+      buffer.clear();
+    }
+
+    for (final sentence in sentences) {
+      if (sentence.length > maxChars) {
+        flush();
+        var rest = sentence;
+        while (rest.length > maxChars) {
+          int cut = rest.lastIndexOf(RegExp(r'[,;:]'), maxChars);
+          if (cut < 80) cut = rest.lastIndexOf(' ', maxChars);
+          if (cut < 80) cut = maxChars - 1;
+          chunks.add(rest.substring(0, cut + 1).trim());
+          rest = rest.substring(cut + 1).trim();
+        }
+        if (rest.isNotEmpty) buffer.write(rest);
+        continue;
+      }
+      if (buffer.isNotEmpty && buffer.length + 1 + sentence.length > maxChars) {
+        flush();
+      }
+      if (buffer.isNotEmpty) buffer.write(' ');
+      buffer.write(sentence);
+    }
+    flush();
+    return chunks.isEmpty ? [clean] : chunks;
   }
 
   void releaseAll() {

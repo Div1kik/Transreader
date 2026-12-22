@@ -1472,6 +1472,12 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
             widget.initialSettings.engineMode ==
                 TranslationEngineMode.offlineNeural ||
             !widget.initialSettings.hasAnyOnlineKey;
+    final engineBadge = widget.initialSettings.engineMode ==
+            TranslationEngineMode.offlineNeural
+        ? 'Оф.ИИ (OPUS-MT)'
+        : isOffline
+            ? 'Офлайн ML Kit'
+            : 'ИИ-перевод';
     final pendingCount = await _queue.pendingCount(widget.book.id);
     final errorCount = await _queue.errorCount(widget.book.id);
 
@@ -1532,7 +1538,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
                             borderRadius: BorderRadius.circular(10),
                           ),
                           child: Text(
-                            isOffline ? 'Офлайн ML Kit' : 'ИИ-перевод',
+                            engineBadge,
                             style: const TextStyle(
                               color: _accent,
                               fontSize: 11,

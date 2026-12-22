@@ -9,6 +9,7 @@ import '../db/book_database.dart';
 import '../main.dart';
 import '../models/book_models.dart';
 import '../models/reader_theme_settings.dart';
+import '../services/neural_translator_service.dart';
 import '../services/offline_translator_service.dart';
 import '../services/settings_service.dart';
 import '../services/translation_queue.dart';
@@ -2194,11 +2195,9 @@ class _ReaderScreenState extends State<ReaderScreen>
     }
   }
 
-  Future<void> _toggleQuickEngine(bool useOffline) async {
-    final nextMode = useOffline
-        ? TranslationEngineMode.offlineLocal
-        : TranslationEngineMode.groqCloud;
-    final updated = _settings.copyWith(engineMode: nextMode);
+  Future<void> _setEngineMode(TranslationEngineMode mode) async {
+    if (_settings.engineMode == mode) return;
+    final updated = _settings.copyWith(engineMode: mode);
     await widget.settingsService.saveSettings(updated);
     widget.translatorService.settings = updated;
     widget.queueController.updateSettings(updated);
@@ -2206,6 +2205,132 @@ class _ReaderScreenState extends State<ReaderScreen>
     if (mounted) {
       setState(() => _settings = updated);
     }
+    if (mode == TranslationEngineMode.offlineNeural && mounted) {
+      bool installed = false;
+      for (final model in NeuralTranslatorService.models) {
+        if (await NeuralTranslatorService.instance.isInstalled(model.id)) {
+          installed = true;
+          break;
+        }
+      }
+      if (!installed && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Оф.ИИ: модель ещё не скачана. Настройки → Офлайн-нейроперевод (OPUS-MT).',
+            ),
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _openEnginePickerSheet() async {
+    final palette = ReaderPalette.of(_appearance.colorTheme);
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) {
+        final mode = _settings.engineMode;
+
+        Widget tile({
+          required TranslationEngineMode value,
+          required IconData icon,
+          required String title,
+          required String subtitle,
+        }) {
+          final selected = mode == value;
+          return ListTile(
+            contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+            leading: Icon(
+              icon,
+              color: selected ? palette.accent : palette.text,
+              size: 22,
+            ),
+            title: Text(
+              title,
+              style: TextStyle(
+                color: palette.text,
+                fontSize: 15,
+                fontWeight: selected ? FontWeight.bold : FontWeight.w500,
+              ),
+            ),
+            subtitle: Text(
+              subtitle,
+              style: TextStyle(color: palette.secondaryText, fontSize: 12),
+            ),
+            trailing: selected
+                ? Icon(Icons.check_circle, color: palette.accent, size: 20)
+                : null,
+            onTap: () {
+              Navigator.of(ctx).pop();
+              _setEngineMode(value);
+            },
+          );
+        }
+
+        return Container(
+          decoration: BoxDecoration(
+            color: palette.surface,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+          ),
+          padding: const EdgeInsets.fromLTRB(20, 14, 20, 24),
+          child: SafeArea(
+            top: false,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Center(
+                  child: Container(
+                    width: 38,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: palette.secondaryText.withOpacity(0.4),
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  'Движок перевода',
+                  style: TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.bold,
+                    color: palette.text,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                tile(
+                  value: TranslationEngineMode.groqCloud,
+                  icon: Icons.bolt,
+                  title: 'ИИ',
+                  subtitle: 'Облачные ИИ-модели — нужен интернет и API-ключ',
+                ),
+                tile(
+                  value: TranslationEngineMode.offlineLocal,
+                  icon: Icons.offline_pin_outlined,
+                  title: 'Офл',
+                  subtitle: 'Офлайн-словарь Google ML Kit — быстро, без интернета',
+                ),
+                tile(
+                  value: TranslationEngineMode.offlineNeural,
+                  icon: Icons.psychology_outlined,
+                  title: 'Оф.ИИ',
+                  subtitle:
+                      'Локальная нейросеть OPUS-MT (EN↔RU) — без интернета, медленнее',
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Модель для Оф.ИИ скачивается в Настройках → Офлайн-нейроперевод (OPUS-MT).',
+                  style: TextStyle(color: palette.secondaryText, fontSize: 11),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
   }
 
   Future<void> _refreshChaptersList() async {
@@ -2986,10 +3111,9 @@ class _ReaderScreenState extends State<ReaderScreen>
         return StatefulBuilder(
           builder: (ctx, setModalState) {
             final palette = ReaderPalette.of(_appearance.colorTheme);
-            final isOffline =
-                _settings.engineMode == TranslationEngineMode.offlineLocal ||
-                    _settings.engineMode ==
-                        TranslationEngineMode.offlineNeural;
+            final engineMode = _settings.engineMode;
+            final isAiEngine = engineMode != TranslationEngineMode.offlineLocal &&
+                engineMode != TranslationEngineMode.offlineNeural;
 
             void apply(ReaderAppearance next) {
               _updateAppearance(next);
@@ -3047,9 +3171,11 @@ class _ReaderScreenState extends State<ReaderScreen>
                           palette: palette,
                           icon: Icons.bolt,
                           label: 'ИИ-модели',
-                          selected: !isOffline,
+                          selected: isAiEngine,
                           onTap: () async {
-                            await _toggleQuickEngine(false);
+                            await _setEngineMode(
+                              TranslationEngineMode.groqCloud,
+                            );
                             setModalState(() {});
                           },
                         ),
@@ -3057,10 +3183,27 @@ class _ReaderScreenState extends State<ReaderScreen>
                         _modeChip(
                           palette: palette,
                           icon: Icons.offline_pin_outlined,
-                          label: 'Офлайн-словарь',
-                          selected: isOffline,
+                          label: 'Офлайн',
+                          selected: engineMode ==
+                              TranslationEngineMode.offlineLocal,
                           onTap: () async {
-                            await _toggleQuickEngine(true);
+                            await _setEngineMode(
+                              TranslationEngineMode.offlineLocal,
+                            );
+                            setModalState(() {});
+                          },
+                        ),
+                        const SizedBox(width: 8),
+                        _modeChip(
+                          palette: palette,
+                          icon: Icons.psychology_outlined,
+                          label: 'Оф.ИИ',
+                          selected: engineMode ==
+                              TranslationEngineMode.offlineNeural,
+                          onTap: () async {
+                            await _setEngineMode(
+                              TranslationEngineMode.offlineNeural,
+                            );
                             setModalState(() {});
                           },
                         ),
@@ -3930,9 +4073,17 @@ class _ReaderScreenState extends State<ReaderScreen>
     final currentChapterTitle = _chapters.isNotEmpty
         ? _chapters[_currentChapterIndex].title
         : 'Глава 1';
-    final isOfflineEngine =
-        _settings.engineMode == TranslationEngineMode.offlineLocal ||
-            _settings.engineMode == TranslationEngineMode.offlineNeural;
+    final engineMode = _settings.engineMode;
+    final engineIcon = engineMode == TranslationEngineMode.offlineNeural
+        ? Icons.psychology
+        : engineMode == TranslationEngineMode.offlineLocal
+            ? Icons.offline_pin
+            : Icons.bolt;
+    final engineLabel = engineMode == TranslationEngineMode.offlineNeural
+        ? 'Оф.ИИ'
+        : engineMode == TranslationEngineMode.offlineLocal
+            ? 'Офл'
+            : 'ИИ';
     final chapterBookmarks = _bookmarks
         .where((b) => b.chapterIndex == _currentChapterIndex)
         .toList();
@@ -3995,12 +4146,12 @@ class _ReaderScreenState extends State<ReaderScreen>
                 child: ActionChip(
                   visualDensity: VisualDensity.compact,
                   avatar: Icon(
-                    isOfflineEngine ? Icons.offline_pin : Icons.bolt,
+                    engineIcon,
                     size: 14,
                     color: palette.accent,
                   ),
                   label: Text(
-                    isOfflineEngine ? 'Офл' : 'ИИ',
+                    engineLabel,
                     style: TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.bold,
@@ -4009,7 +4160,7 @@ class _ReaderScreenState extends State<ReaderScreen>
                   ),
                   backgroundColor: palette.background,
                   side: BorderSide(color: palette.accent.withOpacity(0.45)),
-                  onPressed: () => _toggleQuickEngine(!isOfflineEngine),
+                  onPressed: _openEnginePickerSheet,
                 ),
               ),
               IconButton(
