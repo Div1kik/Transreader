@@ -181,7 +181,9 @@ class _LibraryScreenState extends State<LibraryScreen>
 
   bool _loading = true;
   bool _importing = false;
-  String? _importStatusText;
+  // Текст прогресса импорта обновляется через notifier, чтобы частые
+  // сообщения не перестраивали всю библиотеку (обложки не мерцают).
+  final ValueNotifier<String?> _importStatusText = ValueNotifier(null);
   bool _autoSyncStarted = false;
 
   @override
@@ -211,6 +213,7 @@ class _LibraryScreenState extends State<LibraryScreen>
     WidgetsBinding.instance.removeObserver(this);
     _dictSearchController.dispose();
     _librarySearchController.dispose();
+    _importStatusText.dispose();
     _queueController.stop();
     _queueController.dispose();
     super.dispose();
@@ -540,12 +543,10 @@ class _LibraryScreenState extends State<LibraryScreen>
         if (proceed != true) return;
       }
 
-      setState(() {
-        _importing = true;
-        _importStatusText = total == 1
-            ? 'Подготовка...'
-            : 'Импорт 1 из $total: ${supported.first.name}';
-      });
+      _importStatusText.value = total == 1
+          ? 'Подготовка...'
+          : 'Импорт 1 из $total: ${supported.first.name}';
+      setState(() => _importing = true);
 
       int imported = 0;
       final errors = <String>[];
@@ -555,12 +556,8 @@ class _LibraryScreenState extends State<LibraryScreen>
         final lowerName = file.name.toLowerCase();
         final isComic = ComicParser.isComicFileName(lowerName);
         final prefix = total > 1 ? 'Импорт ${i + 1} из $total: ${file.name}' : null;
-        if (mounted) {
-          setState(() {
-            _importStatusText = prefix ??
-                (isComic ? 'Подготовка комикса...' : 'Чтение файла...');
-          });
-        }
+        _importStatusText.value = prefix ??
+            (isComic ? 'Подготовка комикса...' : 'Чтение файла...');
         try {
           if (file.size > 1024 * 1024 * 1024) {
             throw Exception('файл слишком большой (максимум 1 ГБ)');
@@ -569,11 +566,8 @@ class _LibraryScreenState extends State<LibraryScreen>
           final bookId =
               '${DateTime.now().microsecondsSinceEpoch}${i % 100}';
           void report(String status) {
-            if (!mounted) return;
-            setState(() {
-              _importStatusText =
-                  prefix == null ? status : '$prefix\n$status';
-            });
+            _importStatusText.value =
+                prefix == null ? status : '$prefix\n$status';
           }
 
           if (isComic) {
@@ -692,11 +686,9 @@ class _LibraryScreenState extends State<LibraryScreen>
         SnackBar(content: Text('Ошибка импорта: $e')),
       );
     } finally {
+      _importStatusText.value = null;
       if (mounted) {
-        setState(() {
-          _importing = false;
-          _importStatusText = null;
-        });
+        setState(() => _importing = false);
       }
     }
   }
@@ -866,6 +858,7 @@ class _LibraryScreenState extends State<LibraryScreen>
               height: height,
               fit: BoxFit.cover,
               cacheWidth: 200,
+              gaplessPlayback: true,
               errorBuilder: (_, __, ___) =>
                   _buildStyledCoverPlaceholder(book, accent, width, height),
             ),
@@ -897,6 +890,7 @@ class _LibraryScreenState extends State<LibraryScreen>
               width: width,
               height: height,
               fit: BoxFit.cover,
+              gaplessPlayback: true,
               errorBuilder: (_, __, ___) =>
                   _buildStyledCoverPlaceholder(book, accent, width, height),
             ),
@@ -1071,7 +1065,7 @@ class _LibraryScreenState extends State<LibraryScreen>
         initialData: _queueController.currentProgress,
         builder: (context, snapshot) {
           final p = snapshot.data ?? const TranslationProgress();
-          final hasActiveBanner = (_importing && _importStatusText != null) ||
+          final hasActiveBanner = _importing ||
               p.isRunning ||
               p.isPausedOffline ||
               p.rateLimitWaitSeconds > 0 ||
@@ -1096,7 +1090,7 @@ class _LibraryScreenState extends State<LibraryScreen>
                   ),
                   child: Row(
                     children: [
-                      if (_importing && _importStatusText != null) ...[
+                      if (_importing) ...[
                         SizedBox(
                           width: 16,
                           height: 16,
@@ -1107,13 +1101,16 @@ class _LibraryScreenState extends State<LibraryScreen>
                         ),
                         const SizedBox(width: 10),
                         Expanded(
-                          child: Text(
-                            _importStatusText!,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 12,
-                              color: Color(0xFFF3ECE4),
+                          child: ValueListenableBuilder<String?>(
+                            valueListenable: _importStatusText,
+                            builder: (context, status, _) => Text(
+                              status ?? 'Импорт...',
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: Color(0xFFF3ECE4),
+                              ),
                             ),
                           ),
                         ),
@@ -1456,44 +1453,38 @@ class _LibraryScreenState extends State<LibraryScreen>
             ),
           ),
           const SizedBox(height: 8),
-          Row(
-            children: [
-              Expanded(
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
-                    children: [
-                      _groupChip('Все', _LibraryGroupMode.all, accent),
-                      const SizedBox(width: 6),
-                      _groupChip('Авторы', _LibraryGroupMode.author, accent),
-                      const SizedBox(width: 6),
-                      _groupChip('Циклы', _LibraryGroupMode.series, accent),
-                      const SizedBox(width: 6),
-                      _groupChip('Умные', _LibraryGroupMode.smart, accent),
-                    ],
-                  ),
-                ),
-              ),
-              if (todayText.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(left: 8),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.schedule, size: 13, color: accent),
-                      const SizedBox(width: 4),
-                      Text(
-                        'Сегодня: $todayText',
-                        style: const TextStyle(
-                          fontSize: 11.5,
-                          color: Color(0xFFA89E93),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-            ],
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                _groupChip('Все', _LibraryGroupMode.all, accent),
+                const SizedBox(width: 6),
+                _groupChip('Авторы', _LibraryGroupMode.author, accent),
+                const SizedBox(width: 6),
+                _groupChip('Циклы', _LibraryGroupMode.series, accent),
+                const SizedBox(width: 6),
+                _groupChip('Умные', _LibraryGroupMode.smart, accent),
+              ],
+            ),
           ),
+          if (todayText.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.schedule, size: 13, color: accent),
+                  const SizedBox(width: 4),
+                  Text(
+                    'Сегодня прочитано: $todayText',
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      color: Color(0xFFA89E93),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           if (_librarySearchController.text.trim().isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: 6),
