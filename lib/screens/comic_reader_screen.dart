@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -73,7 +74,6 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   bool _autoErrorShown = false;
   int? _queueStreamPage;
   bool _queueWasActiveForBook = false;
-  final Set<String> _peekRegions = {};
 
   ComicTranslationQueue get _queue => ComicTranslationQueue.instance;
   ComicQueueState get _queueState => _queue.state;
@@ -310,7 +310,6 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     if (clamped == _currentPageIndex) return;
     setState(() {
       _currentPageIndex = clamped;
-      _peekRegions.clear();
     });
     if (countPage) _pendingPages++;
     _scheduleSave();
@@ -362,8 +361,8 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     if (ctrl != null && ctrl.hasClients) {
       ctrl.animateToPage(
         gIdx,
-        duration: const Duration(milliseconds: 240),
-        curve: Curves.easeOutCubic,
+        duration: const Duration(milliseconds: 340),
+        curve: Curves.easeInOutCubic,
       );
       final spreadPage = (_spreads.isNotEmpty && gIdx < _spreads.length)
           ? _spreads[gIdx].first.pageIndex
@@ -418,8 +417,8 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     if (_spreads.isEmpty || gIdx < 0 || gIdx >= _spreads.length) return;
     ctrl.animateToPage(
       gIdx,
-      duration: const Duration(milliseconds: 240),
-      curve: Curves.easeOutCubic,
+      duration: const Duration(milliseconds: 340),
+      curve: Curves.easeInOutCubic,
     );
     _setCurrentPage(_spreads[gIdx].first.pageIndex);
   }
@@ -853,7 +852,13 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
           child: SizedBox(
             width: viewportSize.width,
             height: viewportSize.height,
-            child: _buildSpreadContent(spreadPages),
+            child: _PageFlip(
+              controller: _galleryController!,
+              index: index,
+              rtl: _rtl,
+              enabled: !_isZoomed,
+              child: _buildSpreadContent(spreadPages),
+            ),
           ),
           childSize: viewportSize,
           minScale: PhotoViewComputedScale.contained,
@@ -992,11 +997,33 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     return _ComicPageCanvas(
       page: page,
       showTranslation: _translationVisible,
-      peekRegions: _peekRegions,
-      onPeekToggle: (key) {
-        setState(() {
-          if (!_peekRegions.add(key)) _peekRegions.remove(key);
-        });
+      onRegionTap: (region) => _openEnlargedRegion(region),
+    );
+  }
+
+  /// Тап по переведённому «облачку» — показываем его крупно по центру.
+  void _openEnlargedRegion(ComicTextRegion region) {
+    if (!region.hasTranslation) return;
+    showGeneralDialog(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: 'Закрыть',
+      barrierColor: Colors.black.withOpacity(0.72),
+      transitionDuration: const Duration(milliseconds: 220),
+      pageBuilder: (ctx, _, __) => _EnlargedBubble(region: region),
+      transitionBuilder: (ctx, animation, _, child) {
+        final scale = CurvedAnimation(
+          parent: animation,
+          curve: Curves.easeOutBack,
+          reverseCurve: Curves.easeInCubic,
+        );
+        return FadeTransition(
+          opacity: animation,
+          child: ScaleTransition(
+            scale: Tween<double>(begin: 0.55, end: 1.0).animate(scale),
+            child: child,
+          ),
+        );
       },
     );
   }
@@ -1412,7 +1439,6 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     if (_verticalMode == value) return;
     setState(() {
       _verticalMode = value;
-      _peekRegions.clear();
     });
     _savePrefBool('comic_vertical', value);
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -2068,14 +2094,12 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
 class _ComicPageCanvas extends StatelessWidget {
   final ComicPage page;
   final bool showTranslation;
-  final Set<String> peekRegions;
-  final void Function(String key)? onPeekToggle;
+  final void Function(ComicTextRegion region)? onRegionTap;
 
   const _ComicPageCanvas({
     required this.page,
     required this.showTranslation,
-    required this.peekRegions,
-    this.onPeekToggle,
+    this.onRegionTap,
   });
 
   @override
@@ -2109,8 +2133,8 @@ class _ComicPageCanvas extends StatelessWidget {
                 ),
               ),
               if (showTranslation)
-                for (int i = 0; i < regions.length; i++)
-                  _buildRegionOverlay(regions[i], i, w, h),
+                for (final region in regions)
+                  _buildRegionOverlay(region, w, h),
             ],
           );
         },
@@ -2120,7 +2144,6 @@ class _ComicPageCanvas extends StatelessWidget {
 
   Widget _buildRegionOverlay(
     ComicTextRegion region,
-    int index,
     double w,
     double h,
   ) {
@@ -2131,9 +2154,7 @@ class _ComicPageCanvas extends StatelessWidget {
     final height = region.height * h;
     if (width < 4 || height < 4) return const SizedBox.shrink();
 
-    final key = '${page.pageIndex}:$index';
-    final peeking = peekRegions.contains(key);
-    final text = peeking ? region.sourceText : region.translatedText;
+    final text = region.translatedText;
     final radius = (width * 0.06).clamp(2.0, 8.0).toDouble();
 
     return Positioned(
@@ -2143,7 +2164,7 @@ class _ComicPageCanvas extends StatelessWidget {
       height: height,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTap: () => onPeekToggle?.call(key),
+        onTap: () => onRegionTap?.call(region),
         child: Container(
           padding: EdgeInsets.symmetric(
             horizontal: width * 0.045,
@@ -2174,6 +2195,197 @@ class _ComicPageCanvas extends StatelessWidget {
                 ),
               );
             },
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 3D-«перелистывание» страницы: страница поворачивается вокруг корешка
+/// (левого края для LTR, правого для RTL) с лёгкой перспективой и тенью.
+class _PageFlip extends StatelessWidget {
+  final PageController controller;
+  final int index;
+  final bool rtl;
+  final bool enabled;
+  final Widget child;
+
+  const _PageFlip({
+    required this.controller,
+    required this.index,
+    required this.rtl,
+    required this.enabled,
+    required this.child,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    if (!enabled) return child;
+    return AnimatedBuilder(
+      animation: controller,
+      child: child,
+      builder: (context, child) {
+        if (!controller.hasClients) return child!;
+        final page = controller.page;
+        if (page == null) return child!;
+        final delta = (index - page).clamp(-1.0, 1.0);
+        if (delta.abs() < 0.001) return child!;
+        final angle = delta * (math.pi / 2) * 0.92;
+        final transform = Matrix4.identity()
+          ..setEntry(3, 2, 0.0016)
+          ..rotateY(angle);
+        return Transform(
+          alignment: rtl ? Alignment.centerRight : Alignment.centerLeft,
+          transform: transform,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withOpacity(0.55 * delta.abs()),
+                  blurRadius: 28,
+                  spreadRadius: 2,
+                ),
+              ],
+            ),
+            child: child,
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Увеличенное «облачко» перевода, открывается по тапу на странице.
+class _EnlargedBubble extends StatefulWidget {
+  final ComicTextRegion region;
+
+  const _EnlargedBubble({required this.region});
+
+  @override
+  State<_EnlargedBubble> createState() => _EnlargedBubbleState();
+}
+
+class _EnlargedBubbleState extends State<_EnlargedBubble> {
+  bool _showOriginal = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final region = widget.region;
+    final bg = Color(region.bgColor);
+    final fg = Color(region.textColor);
+    final text = _showOriginal ? region.sourceText : region.translatedText;
+    final len = text.length;
+    final fontSize = len > 420 ? 18.0 : (len > 220 ? 20.0 : 23.0);
+    final canToggle = region.sourceText.trim().isNotEmpty &&
+        region.sourceText.trim() != region.translatedText.trim();
+    final size = MediaQuery.of(context).size;
+
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 40),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () {},
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth: math.min(size.width * 0.9, 520.0),
+              maxHeight: size.height * 0.72,
+            ),
+            child: Container(
+              padding: const EdgeInsets.fromLTRB(22, 22, 22, 16),
+              decoration: BoxDecoration(
+                color: bg,
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(color: fg.withOpacity(0.12), width: 1.5),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withOpacity(0.55),
+                    blurRadius: 32,
+                    offset: const Offset(0, 14),
+                  ),
+                ],
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: SingleChildScrollView(
+                      child: Text(
+                        text,
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          color: fg,
+                          fontSize: fontSize,
+                          fontWeight: FontWeight.w600,
+                          height: 1.28,
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (canToggle) ...[
+                    const SizedBox(height: 14),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _BubbleToggleChip(
+                          label: 'Перевод',
+                          selected: !_showOriginal,
+                          color: fg,
+                          onTap: () => setState(() => _showOriginal = false),
+                        ),
+                        const SizedBox(width: 8),
+                        _BubbleToggleChip(
+                          label: 'Оригинал',
+                          selected: _showOriginal,
+                          color: fg,
+                          onTap: () => setState(() => _showOriginal = true),
+                        ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _BubbleToggleChip extends StatelessWidget {
+  final String label;
+  final bool selected;
+  final Color color;
+  final VoidCallback onTap;
+
+  const _BubbleToggleChip({
+    required this.label,
+    required this.selected,
+    required this.color,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        decoration: BoxDecoration(
+          color: selected ? color.withOpacity(0.16) : Colors.transparent,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: color.withOpacity(selected ? 0.55 : 0.2)),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            color: color.withOpacity(selected ? 1.0 : 0.65),
+            fontSize: 12.5,
+            fontWeight: FontWeight.w700,
           ),
         ),
       ),
