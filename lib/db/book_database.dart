@@ -2170,7 +2170,7 @@ class BookDatabase {
   }) async {
     final bookMap = Map<String, dynamic>.from((data['book'] as Map?) ?? {});
     final format = (bookMap['format'] ?? 'FB2').toString().toUpperCase();
-    final isComic = format == 'CBZ';
+    final isComic = format == 'CBZ' || format == 'CBR';
     final newId =
         '${DateTime.now().millisecondsSinceEpoch}-${math.Random().nextInt(99999)}';
     final docs = await getApplicationDocumentsDirectory();

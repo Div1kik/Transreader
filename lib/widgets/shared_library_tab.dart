@@ -525,7 +525,9 @@ class _SharedLibraryTabState extends State<SharedLibraryTab> {
         mainAxisSize: MainAxisSize.min,
         children: [
           Icon(
-            format == 'CBZ' ? Icons.photo_library_outlined : Icons.auto_stories,
+            format == 'CBZ' || format == 'CBR'
+                ? Icons.photo_library_outlined
+                : Icons.auto_stories,
             color: _accent,
             size: 20,
           ),

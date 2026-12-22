@@ -49,7 +49,7 @@ VALID_COLLECTIONS = {
     "book_content",
     "comic_pages",
 }
-VALID_FORMATS = {"FB2", "EPUB", "TXT", "PDF", "CBZ"}
+VALID_FORMATS = {"FB2", "EPUB", "TXT", "PDF", "CBZ", "CBR"}
 USERNAME_MIN = 3
 USERNAME_MAX = 32
 PASSWORD_MIN = 4

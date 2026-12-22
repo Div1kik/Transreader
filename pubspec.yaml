@@ -29,6 +29,7 @@ dependencies:
   flutter_tts: ^4.2.5
   onnxruntime: ^1.4.1
   ffi: ^2.1.0
+  koni_archive: ^0.9.0
 
 dev_dependencies:
   flutter_test:

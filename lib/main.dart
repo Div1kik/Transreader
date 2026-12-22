@@ -474,7 +474,10 @@ class _LibraryScreenState extends State<LibraryScreen>
 
       final file = result.files.first;
       final lowerName = file.name.toLowerCase();
-      final isComic = lowerName.endsWith('.cbz') || lowerName.endsWith('.zip');
+      final isComic = lowerName.endsWith('.cbz') ||
+          lowerName.endsWith('.zip') ||
+          lowerName.endsWith('.cbr') ||
+          lowerName.endsWith('.rar');
       if (!lowerName.endsWith('.txt') &&
           !lowerName.endsWith('.fb2') &&
           !lowerName.endsWith('.epub') &&
@@ -482,11 +485,9 @@ class _LibraryScreenState extends State<LibraryScreen>
           !isComic) {
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
+          const SnackBar(
             content: Text(
-              lowerName.endsWith('.cbr')
-                  ? 'Формат CBR не поддерживается — перепакуйте архив в CBZ или ZIP'
-                  : 'Выберите файл формата .pdf, .epub, .fb2, .txt, .cbz или .zip',
+              'Выберите файл формата .pdf, .epub, .fb2, .txt, .cbz, .zip или .cbr',
             ),
           ),
         );
@@ -806,7 +807,8 @@ class _LibraryScreenState extends State<LibraryScreen>
               Icon(
                 book.format.toUpperCase() == 'PDF'
                     ? Icons.picture_as_pdf
-                    : (book.format.toUpperCase() == 'CBZ'
+                    : (book.format.toUpperCase() == 'CBZ' ||
+                            book.format.toUpperCase() == 'CBR'
                         ? Icons.photo_library_outlined
                         : Icons.auto_stories),
                 size: 13,
@@ -1486,7 +1488,7 @@ class _LibraryScreenState extends State<LibraryScreen>
                       isThisDownloading
                           ? 'Переводится: гл. ${p.currentChapter} (${p.translatedParagraphsInChapter}/${p.totalParagraphsInChapter})'
                           : book.isComic
-                              ? 'CBZ • Стр. ${(book.lastPageIndex + 1).clamp(1, book.totalPages > 0 ? book.totalPages : 1)}/${book.totalPages} • $pct%'
+                              ? '${book.format.toUpperCase()} • Стр. ${(book.lastPageIndex + 1).clamp(1, book.totalPages > 0 ? book.totalPages : 1)}/${book.totalPages} • $pct%'
                               : '${book.format.toUpperCase()} • Гл. ${book.lastChapterIndex + 1}/${book.totalChapters} • $pct%',
                       style: TextStyle(
                         color: isThisDownloading

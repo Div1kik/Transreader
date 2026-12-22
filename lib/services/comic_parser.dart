@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:archive/archive.dart';
+import 'package:koni_archive/koni_archive.dart' as koni;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
@@ -21,7 +22,15 @@ class ParsedComicBundle {
   });
 }
 
-/// Импорт комиксов/манги из архивов CBZ/ZIP.
+/// Одна картинка архива: имя внутри архива и ленивое чтение содержимого.
+class _ComicEntry {
+  final String name;
+  final Future<Uint8List> Function() read;
+
+  const _ComicEntry(this.name, this.read);
+}
+
+/// Импорт комиксов/манги из архивов CBZ/ZIP и CBR/RAR.
 /// Изображения распаковываются в постоянную папку приложения, чтобы
 /// библиотека работала офлайн и после обновлений.
 class ComicParser {
@@ -38,7 +47,15 @@ class ComicParser {
 
   static bool isComicFileName(String fileName) {
     final lower = fileName.toLowerCase();
-    return lower.endsWith('.cbz') || lower.endsWith('.zip');
+    return lower.endsWith('.cbz') ||
+        lower.endsWith('.zip') ||
+        lower.endsWith('.cbr') ||
+        lower.endsWith('.rar');
+  }
+
+  static bool _isRarFileName(String fileName) {
+    final lower = fileName.toLowerCase();
+    return lower.endsWith('.cbr') || lower.endsWith('.rar');
   }
 
   static bool _isImagePath(String path) {
@@ -105,136 +122,158 @@ class ComicParser {
     void Function(String status)? onProgress,
   }) async {
     onProgress?.call('Открываем архив...');
-    final Archive archive;
+    final isRar = _isRarFileName(fileName);
+    final List<_ComicEntry> imageEntries;
+    koni.Archive? rarArchive;
     try {
-      archive = ZipDecoder().decodeBytes(bytes);
+      if (isRar) {
+        // CBR/RAR (RAR4 и RAR5) читаем чистым Dart-декодером koni_rar.
+        final archive = await koni.Archive.openBytes(
+          bytes,
+          format: const koni.RarFormat(),
+        );
+        rarArchive = archive;
+        imageEntries = [
+          for (final f in archive.files)
+            if (f.isFile && _isImagePath(f.path) && !_isJunkEntry(f.path))
+              _ComicEntry(f.path, () => archive.readBytes(f)),
+        ];
+      } else {
+        final archive = ZipDecoder().decodeBytes(bytes);
+        imageEntries = [
+          for (final f in archive.files)
+            if (f.isFile && _isImagePath(f.name) && !_isJunkEntry(f.name))
+              _ComicEntry(f.name, () async {
+                final content = f.content as List<int>;
+                return content is Uint8List
+                    ? content
+                    : Uint8List.fromList(content);
+              }),
+        ];
+      }
     } catch (_) {
       throw Exception(
-        'Не удалось открыть архив. Поддерживаются CBZ и ZIP с изображениями.',
+        'Не удалось открыть архив. Поддерживаются CBZ, ZIP и CBR (RAR) с изображениями.',
       );
     }
 
-    final imageEntries = archive.files
-        .where((f) =>
-            f.isFile && _isImagePath(f.name) && !_isJunkEntry(f.name))
-        .toList();
-
-    if (imageEntries.isEmpty) {
-      throw Exception(
-        'В архиве не найдено изображений (JPG, PNG, WEBP). Проверьте содержимое CBZ/ZIP.',
-      );
-    }
-
-    // Определяем папки-главы: если изображения лежат в нескольких
-    // подпапках, каждая подпапка — отдельная глава.
-    final dirSet = <String>{};
-    for (final e in imageEntries) {
-      final dir = p.dirname(e.name).replaceAll('\\', '/');
-      dirSet.add(dir == '.' ? '' : dir);
-    }
-    final grouped = dirSet.length > 1;
-
-    final groups = <String, List<ArchiveFile>>{};
-    for (final e in imageEntries) {
-      final dir = p.dirname(e.name).replaceAll('\\', '/');
-      final key = grouped ? (dir == '.' ? '' : dir) : '';
-      groups.putIfAbsent(key, () => []).add(e);
-    }
-    final groupKeys = groups.keys.toList()..sort(_naturalCompare);
-
-    final cleanBookTitle = _cleanTitle(
-      p.basenameWithoutExtension(fileName),
-    );
-    final docsDir = await getApplicationDocumentsDirectory();
-    final comicDir = Directory(p.join(docsDir.path, 'comics', bookId));
-    if (await comicDir.exists()) {
-      await comicDir.delete(recursive: true);
-    }
-    await comicDir.create(recursive: true);
-
-    final chapters = <Chapter>[];
-    final pages = <ComicPage>[];
-    int globalPageIndex = 0;
-    int chapterIndex = 0;
-
-    for (final key in groupKeys) {
-      final entries = groups[key]!
-        ..sort((a, b) => _naturalCompare(a.name, b.name));
-
-      final String chapterTitle;
-      if (grouped && key.isNotEmpty) {
-        chapterTitle = _cleanTitle(p.basename(key));
-      } else if (grouped) {
-        chapterTitle = 'Вступление';
-      } else {
-        chapterTitle = cleanBookTitle;
+    try {
+      if (imageEntries.isEmpty) {
+        throw Exception(
+          'В архиве не найдено изображений (JPG, PNG, WEBP). Проверьте содержимое CBZ/CBR.',
+        );
       }
 
-      final chapterOutDir = Directory(
-        p.join(comicDir.path, 'ch$chapterIndex'),
+      // Определяем папки-главы: если изображения лежат в нескольких
+      // подпапках, каждая подпапка — отдельная глава.
+      final dirSet = <String>{};
+      for (final e in imageEntries) {
+        final dir = p.dirname(e.name).replaceAll('\\', '/');
+        dirSet.add(dir == '.' ? '' : dir);
+      }
+      final grouped = dirSet.length > 1;
+
+      final groups = <String, List<_ComicEntry>>{};
+      for (final e in imageEntries) {
+        final dir = p.dirname(e.name).replaceAll('\\', '/');
+        final key = grouped ? (dir == '.' ? '' : dir) : '';
+        groups.putIfAbsent(key, () => []).add(e);
+      }
+      final groupKeys = groups.keys.toList()..sort(_naturalCompare);
+
+      final cleanBookTitle = _cleanTitle(
+        p.basenameWithoutExtension(fileName),
       );
-      await chapterOutDir.create(recursive: true);
+      final docsDir = await getApplicationDocumentsDirectory();
+      final comicDir = Directory(p.join(docsDir.path, 'comics', bookId));
+      if (await comicDir.exists()) {
+        await comicDir.delete(recursive: true);
+      }
+      await comicDir.create(recursive: true);
 
-      chapters.add(
-        Chapter(
-          bookId: bookId,
-          index: chapterIndex,
-          title: chapterTitle,
-          status: ChapterStatus.pending,
-        ),
-      );
+      final chapters = <Chapter>[];
+      final pages = <ComicPage>[];
+      int globalPageIndex = 0;
+      int chapterIndex = 0;
 
-      int localIndex = 0;
-      for (final entry in entries) {
-        final content = entry.content as List<int>;
-        final data = content is Uint8List
-            ? content
-            : Uint8List.fromList(content);
-        if (data.isEmpty) continue;
+      for (final key in groupKeys) {
+        final entries = groups[key]!
+          ..sort((a, b) => _naturalCompare(a.name, b.name));
 
-        final ext = p.extension(entry.name).toLowerCase();
-        final outPath = p.join(
-          chapterOutDir.path,
-          '${localIndex.toString().padLeft(4, '0')}$ext',
+        final String chapterTitle;
+        if (grouped && key.isNotEmpty) {
+          chapterTitle = _cleanTitle(p.basename(key));
+        } else if (grouped) {
+          chapterTitle = 'Вступление';
+        } else {
+          chapterTitle = cleanBookTitle;
+        }
+
+        final chapterOutDir = Directory(
+          p.join(comicDir.path, 'ch$chapterIndex'),
         );
-        await File(outPath).writeAsBytes(data, flush: false);
+        await chapterOutDir.create(recursive: true);
 
-        final size = await _readImageSize(data);
-        pages.add(
-          ComicPage(
+        chapters.add(
+          Chapter(
             bookId: bookId,
-            chapterIndex: chapterIndex,
-            pageIndex: globalPageIndex,
-            imagePath: outPath,
-            width: size.width,
-            height: size.height,
+            index: chapterIndex,
+            title: chapterTitle,
+            status: ChapterStatus.pending,
           ),
         );
-        globalPageIndex++;
-        localIndex++;
-        if (globalPageIndex % 8 == 0) {
-          onProgress?.call(
-            'Распаковка страниц: $globalPageIndex / ${imageEntries.length}',
+
+        int localIndex = 0;
+        for (final entry in entries) {
+          final data = await entry.read();
+          if (data.isEmpty) continue;
+
+          final ext = p.extension(entry.name).toLowerCase();
+          final outPath = p.join(
+            chapterOutDir.path,
+            '${localIndex.toString().padLeft(4, '0')}$ext',
           );
+          await File(outPath).writeAsBytes(data, flush: false);
+
+          final size = await _readImageSize(data);
+          pages.add(
+            ComicPage(
+              bookId: bookId,
+              chapterIndex: chapterIndex,
+              pageIndex: globalPageIndex,
+              imagePath: outPath,
+              width: size.width,
+              height: size.height,
+            ),
+          );
+          globalPageIndex++;
+          localIndex++;
+          if (globalPageIndex % 8 == 0) {
+            onProgress?.call(
+              'Распаковка страниц: $globalPageIndex / ${imageEntries.length}',
+            );
+          }
         }
+        chapterIndex++;
       }
-      chapterIndex++;
+
+      if (pages.isEmpty) {
+        throw Exception('Не удалось распаковать ни одной страницы.');
+      }
+
+      final book = Book(
+        id: bookId,
+        title: cleanBookTitle.isEmpty ? 'Комикс' : cleanBookTitle,
+        format: isRar ? 'CBR' : 'CBZ',
+        coverPath: pages.first.imagePath,
+        totalChapters: chapters.length,
+        totalPages: pages.length,
+      );
+
+      onProgress?.call('Готово: ${pages.length} страниц');
+      return ParsedComicBundle(book: book, chapters: chapters, pages: pages);
+    } finally {
+      await rarArchive?.close();
     }
-
-    if (pages.isEmpty) {
-      throw Exception('Не удалось распаковать ни одной страницы.');
-    }
-
-    final book = Book(
-      id: bookId,
-      title: cleanBookTitle.isEmpty ? 'Комикс' : cleanBookTitle,
-      format: 'CBZ',
-      coverPath: pages.first.imagePath,
-      totalChapters: chapters.length,
-      totalPages: pages.length,
-    );
-
-    onProgress?.call('Готово: ${pages.length} страниц');
-    return ParsedComicBundle(book: book, chapters: chapters, pages: pages);
   }
 }
