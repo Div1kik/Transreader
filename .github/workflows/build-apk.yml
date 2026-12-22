@@ -193,6 +193,45 @@ jobs:
                   print('  ', line.strip())
           PY
 
+      - name: Set Kotlin Gradle plugin 2.2.20
+        run: |
+          python3 - <<'PY'
+          import os, re
+          # flutter_tts 4.2.5 собран Kotlin 2.2.20 — поднимаем Kotlin-плагин проекта.
+          for path in ('android/settings.gradle.kts', 'android/settings.gradle'):
+              if not os.path.exists(path):
+                  continue
+              s = open(path, encoding='utf-8').read()
+              out = re.sub(
+                  r'(id\s*\(?\s*["\']org\.jetbrains\.kotlin\.android["\']\s*\)?\s*version\s*["\'])[^"\']+(["\'])',
+                  r'\g<1>2.2.20\g<2>',
+                  s,
+              )
+              out = re.sub(
+                  r'(kotlin[_-]version\s*=\s*["\'])[^"\']+(["\'])',
+                  r'\g<1>2.2.20\g<2>',
+                  out,
+              )
+              if out != s:
+                  open(path, 'w', encoding='utf-8').write(out)
+              print('Patched', path)
+              for line in out.splitlines():
+                  if 'kotlin' in line.lower():
+                      print('  ', line.strip())
+          for path in ('android/build.gradle.kts', 'android/build.gradle'):
+              if not os.path.exists(path):
+                  continue
+              s = open(path, encoding='utf-8').read()
+              out = re.sub(
+                  r'(kotlin_version\s*=\s*["\'])[^"\']+(["\'])',
+                  r'\g<1>2.2.20\g<2>',
+                  s,
+              )
+              if out != s:
+                  open(path, 'w', encoding='utf-8').write(out)
+                  print('Patched', path)
+          PY
+
       - name: Configure Volume Key and System Brightness in MainActivity
         run: |
           KT_MAIN=$(find android/app/src/main -name "MainActivity.kt" | head -n 1)
