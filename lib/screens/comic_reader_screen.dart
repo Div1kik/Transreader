@@ -62,6 +62,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   String _ocrScriptLabel =
       'Латиница (EN, RU, EU)';
 
+  final GlobalKey _canvasKey = GlobalKey();
   PageController? _galleryController;
   final ScrollController _verticalController = ScrollController();
   List<List<ComicPage>> _spreads = [];
@@ -741,6 +742,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     return Scaffold(
       backgroundColor: _bg,
       body: Stack(
+        key: _canvasKey,
         children: [
           Positioned.fill(child: _buildCanvas()),
           if (_showControls) Positioned(top: 0, left: 0, right: 0, child: _buildTopBar()),
@@ -854,7 +856,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
           child: SizedBox(
             width: viewportSize.width,
             height: viewportSize.height,
-            child: _PageSlide(
+            child: _PageCurl(
               controller: _galleryController!,
               index: index,
               rtl: _rtl,
@@ -869,6 +871,13 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
           maxScale: PhotoViewComputedScale.covered * 4.0,
           onTapUp: (ctx, details, value) {
             if (_isZoomed) return;
+            if (_tryOpenBubbleInSpread(
+              spreadPages,
+              details.localPosition,
+              viewportSize,
+            )) {
+              return;
+            }
             _handleTap(details.localPosition, constraints.maxWidth);
           },
         );
@@ -940,6 +949,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
       onTapUp: (details) {
+        if (_tryOpenBubbleInVertical(details.localPosition, width)) return;
         final dx = details.localPosition.dx;
         if (dx < width * 0.22) {
           if (_rtl) {
@@ -1000,8 +1010,110 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     return _ComicPageCanvas(
       page: page,
       showTranslation: _translationVisible,
-      onRegionTap: (region, rect) => _openEnlargedRegion(region, rect),
     );
+  }
+
+  /// Ищет переведённое облачко под точкой (координаты нормализованы 0..1).
+  ComicTextRegion? _hitRegion(ComicPage page, double nx, double ny) {
+    // Небольшой запас, чтобы по маленьким облачкам было проще попасть.
+    const pad = 0.012;
+    for (final r in page.regions.reversed) {
+      if (!r.hasTranslation) continue;
+      final l = r.left.clamp(0.0, 1.0).toDouble();
+      final t = r.top.clamp(0.0, 1.0).toDouble();
+      final rr = r.right.clamp(0.0, 1.0).toDouble();
+      final b = r.bottom.clamp(0.0, 1.0).toDouble();
+      if (nx >= l - pad &&
+          nx <= rr + pad &&
+          ny >= t - pad &&
+          ny <= b + pad) {
+        return r;
+      }
+    }
+    return null;
+  }
+
+  Rect _canvasGlobalRect(Rect local) {
+    final box = _canvasKey.currentContext?.findRenderObject();
+    if (box is RenderBox && box.hasSize) {
+      return local.shift(box.localToGlobal(Offset.zero));
+    }
+    return local;
+  }
+
+  /// Тап по облачку в постраничном режиме: координаты приходят из
+  /// PhotoView.onTapUp (относительно области просмотра).
+  bool _tryOpenBubbleInSpread(
+    List<ComicPage> pages,
+    Offset localPosition,
+    Size viewport,
+  ) {
+    if (!_translationVisible || pages.isEmpty) return false;
+    final totalAspect = pages.fold<double>(
+      0,
+      (acc, p) => acc + _aspectOf(p),
+    );
+    final aspect = totalAspect <= 0 ? 0.68 : totalAspect;
+    final spreadW = math.min(viewport.width, viewport.height * aspect);
+    final spreadH = spreadW / aspect;
+    final spreadRect = Rect.fromLTWH(
+      (viewport.width - spreadW) / 2,
+      (viewport.height - spreadH) / 2,
+      spreadW,
+      spreadH,
+    );
+    if (!spreadRect.contains(localPosition)) return false;
+    final ordered = _rtl ? pages.reversed.toList() : pages;
+    var slotLeft = spreadRect.left;
+    for (final page in ordered) {
+      final pageW = spreadW * _aspectOf(page) / aspect;
+      if (localPosition.dx <= slotLeft + pageW) {
+        final nx = ((localPosition.dx - slotLeft) / pageW).clamp(0.0, 1.0);
+        final ny = ((localPosition.dy - spreadRect.top) / spreadH)
+            .clamp(0.0, 1.0);
+        final region = _hitRegion(page, nx, ny);
+        if (region == null) return false;
+        final localRect = Rect.fromLTWH(
+          slotLeft + region.left.clamp(0.0, 1.0) * pageW,
+          spreadRect.top + region.top.clamp(0.0, 1.0) * spreadH,
+          region.width * pageW,
+          region.height * spreadH,
+        );
+        _openEnlargedRegion(region, _canvasGlobalRect(localRect));
+        return true;
+      }
+      slotLeft += pageW;
+    }
+    return false;
+  }
+
+  /// Тап по облачку в вертикальном (вебтун) режиме.
+  bool _tryOpenBubbleInVertical(Offset localPosition, double width) {
+    if (!_translationVisible || _pages.isEmpty) return false;
+    final scroll =
+        _verticalController.hasClients ? _verticalController.offset : 0.0;
+    final contentY = scroll + localPosition.dy;
+    var acc = 0.0;
+    for (int i = 0; i < _pages.length; i++) {
+      final h = _verticalHeightForPage(i, width);
+      if (contentY >= acc && contentY < acc + h) {
+        final page = _pages[i];
+        final nx = (localPosition.dx / width).clamp(0.0, 1.0);
+        final ny = ((contentY - acc) / h).clamp(0.0, 1.0);
+        final region = _hitRegion(page, nx, ny);
+        if (region == null) return false;
+        final localRect = Rect.fromLTWH(
+          region.left.clamp(0.0, 1.0) * width,
+          acc - scroll + region.top.clamp(0.0, 1.0) * h,
+          region.width * width,
+          region.height * h,
+        );
+        _openEnlargedRegion(region, _canvasGlobalRect(localRect));
+        return true;
+      }
+      acc += h;
+    }
+    return false;
   }
 
   /// Тап по переведённому «облачку» — оно «вылетает» из своего места
@@ -2104,12 +2216,10 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
 class _ComicPageCanvas extends StatelessWidget {
   final ComicPage page;
   final bool showTranslation;
-  final void Function(ComicTextRegion region, Rect globalRect)? onRegionTap;
 
   const _ComicPageCanvas({
     required this.page,
     required this.showTranslation,
-    this.onRegionTap,
   });
 
   @override
@@ -2172,48 +2282,37 @@ class _ComicPageCanvas extends StatelessWidget {
       top: top,
       width: width,
       height: height,
-      child: Builder(
-        builder: (bubbleCtx) => GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: () {
-            Rect rect = Rect.fromLTWH(left, top, width, height);
-            final box = bubbleCtx.findRenderObject();
-            if (box is RenderBox && box.hasSize) {
-              rect = box.localToGlobal(Offset.zero) & box.size;
-            }
-            onRegionTap?.call(region, rect);
-          },
-          child: Container(
-            padding: EdgeInsets.symmetric(
-              horizontal: width * 0.045,
-              vertical: height * 0.04,
-            ),
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              color: Color(region.bgColor),
-              borderRadius: BorderRadius.circular(radius),
-            ),
-            child: LayoutBuilder(
-              builder: (ctx, rc) {
-                return FittedBox(
-                  fit: BoxFit.scaleDown,
-                  alignment: Alignment.center,
-                  child: SizedBox(
-                    width: rc.maxWidth,
-                    child: Text(
-                      text,
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        color: Color(region.textColor),
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
-                        height: 1.12,
-                      ),
+      child: IgnorePointer(
+        child: Container(
+          padding: EdgeInsets.symmetric(
+            horizontal: width * 0.045,
+            vertical: height * 0.04,
+          ),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: Color(region.bgColor),
+            borderRadius: BorderRadius.circular(radius),
+          ),
+          child: LayoutBuilder(
+            builder: (ctx, rc) {
+              return FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.center,
+                child: SizedBox(
+                  width: rc.maxWidth,
+                  child: Text(
+                    text,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      color: Color(region.textColor),
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                      height: 1.12,
                     ),
                   ),
-                );
-              },
-            ),
+                ),
+              );
+            },
           ),
         ),
       ),
@@ -2221,9 +2320,10 @@ class _ComicPageCanvas extends StatelessWidget {
   }
 }
 
-/// Перелистывание «страница поверх страницы»: верхняя страница уезжает
-/// с тенью, нижняя остаётся на месте, чуть уменьшается и затемняется.
-class _PageSlide extends StatelessWidget {
+/// Реалистичное 3D-перелистывание страницы комикса: лист поворачивается
+/// вокруг корешка с перспективой, изгибается (блик + тень у сгиба),
+/// отбрасывает тень на следующую страницу и показывает оборотную сторону.
+class _PageCurl extends StatelessWidget {
   final PageController controller;
   final int index;
   final bool rtl;
@@ -2231,7 +2331,7 @@ class _PageSlide extends StatelessWidget {
   final double width;
   final Widget child;
 
-  const _PageSlide({
+  const _PageCurl({
     required this.controller,
     required this.index,
     required this.rtl,
@@ -2251,48 +2351,122 @@ class _PageSlide extends StatelessWidget {
         final page = controller.page;
         if (page == null) return child!;
         final delta = (index - page).clamp(-1.0, 1.0);
-        if (delta.abs() < 0.001) return child!;
+        // Гасим собственный сдвиг PageView — страницы стоят на своих местах,
+        // а перелистывание делает сам лист.
+        final pinDx = rtl ? delta * width : -delta * width;
+        final base = page.floor();
+        final frac = (page - base).clamp(0.0, 1.0);
+        final turning = frac > 0.0005 && frac < 0.9995;
 
-        if (delta <= 0) {
-          // Нижняя страница: гасим сдвиг PageView, чтобы она стояла на месте,
-          // пока верхняя перелистывается поверх неё.
-          final t = delta.abs();
-          final dx = rtl ? delta * width : -delta * width;
+        if (index < base || index > base + 1) {
           return Transform.translate(
-            offset: Offset(dx, 0),
+            offset: Offset(pinDx, 0),
+            child: child,
+          );
+        }
+
+        if (index == base) {
+          if (!turning) {
+            return delta.abs() < 0.0005
+                ? child!
+                : Transform.translate(
+                    offset: Offset(pinDx, 0),
+                    child: child,
+                  );
+          }
+          // Страница под перелистываемым листом: чуть проседает и темнеет
+          // у корешка от падающей тени.
+          final lift = math.sin(frac * math.pi);
+          final shade = 0.46 * lift;
+          final hinge = rtl ? Alignment.centerRight : Alignment.centerLeft;
+          final far = rtl ? Alignment.centerLeft : Alignment.centerRight;
+          return Transform.translate(
+            offset: Offset(pinDx, 0),
             child: Transform.scale(
-              scale: 1 - 0.045 * t,
+              scale: 1 - 0.02 * lift,
               child: Stack(
                 fit: StackFit.expand,
                 children: [
                   child!,
-                  IgnorePointer(
-                    child: ColoredBox(
-                      color: Colors.black.withOpacity(0.24 * t),
+                  if (shade > 0.001)
+                    IgnorePointer(
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: hinge,
+                            end: far,
+                            stops: const [0.0, 0.38, 1.0],
+                            colors: [
+                              Colors.black.withOpacity(shade),
+                              Colors.black.withOpacity(shade * 0.35),
+                              Colors.transparent,
+                            ],
+                          ),
+                        ),
+                      ),
                     ),
-                  ),
                 ],
               ),
             ),
           );
         }
 
-        // Верхняя (перелистываемая) страница: лёгкий масштаб и тень,
-        // падающая на нижнюю страницу.
-        final t = delta.clamp(0.0, 1.0);
-        return Transform.scale(
-          scale: 0.96 + 0.04 * (1 - t),
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withOpacity(0.6 * t),
-                  blurRadius: 32,
-                  spreadRadius: 1,
-                ),
+        // index == base + 1: сам перелистываемый лист.
+        // folded: 1 — лист «сложен» за корешком, 0 — лежит ровно.
+        final folded = 1 - frac;
+        final angle = math.pi * folded * (rtl ? 1 : -1);
+        final crease = math.sin(frac * math.pi);
+        final frontVisible = folded < 0.5;
+        final matrix = Matrix4.identity()
+          ..setEntry(3, 2, 0.0011)
+          ..rotateY(angle);
+        final hinge = rtl ? Alignment.centerRight : Alignment.centerLeft;
+        final far = rtl ? Alignment.centerLeft : Alignment.centerRight;
+        return Transform.translate(
+          offset: Offset(pinDx, 0),
+          child: Transform(
+            alignment: hinge,
+            transform: matrix,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                if (frontVisible)
+                  child!
+                else
+                  // Оборотная сторона листа.
+                  Container(
+                    color: const Color(0xFF15120F),
+                    child: Opacity(
+                      opacity: 0.12,
+                      child: Transform(
+                        alignment: Alignment.center,
+                        transform: Matrix4.identity()
+                          ..scale(-1.0, 1.0, 1.0),
+                        child: child,
+                      ),
+                    ),
+                  ),
+                if (crease > 0.001)
+                  IgnorePointer(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: hinge,
+                          end: far,
+                          stops: const [0.0, 0.10, 0.55, 0.86, 1.0],
+                          colors: [
+                            Colors.black.withOpacity(0.45 * crease),
+                            Colors.white.withOpacity(0.10 * crease),
+                            Colors.transparent,
+                            Colors.white.withOpacity(0.20 * crease),
+                            Colors.black.withOpacity(0.24 * crease),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
               ],
             ),
-            child: child,
           ),
         );
       },

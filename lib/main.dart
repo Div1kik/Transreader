@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -132,7 +133,7 @@ class TransReaderApp extends StatelessWidget {
   }
 }
 
-enum _LibraryGroupMode { all, author, series, smart }
+enum _LibraryGroupMode { all, author, series, smart, direction }
 
 class _LibraryRow {
   final bool isHeader;
@@ -176,6 +177,7 @@ class _LibraryScreenState extends State<LibraryScreen>
   final TextEditingController _librarySearchController =
       TextEditingController();
   _LibraryGroupMode _groupMode = _LibraryGroupMode.all;
+  int _directionIndex = 0;
   final Set<String> _collapsedGroups = {};
   int _todayReadingSeconds = 0;
 
@@ -1298,6 +1300,120 @@ class _LibraryScreenState extends State<LibraryScreen>
     return authors.join(', ');
   }
 
+  static String _plural(int n, String one, String few, String many) {
+    final m10 = n.abs() % 10;
+    final m100 = n.abs() % 100;
+    if (m10 == 1 && m100 != 11) return one;
+    if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return few;
+    return many;
+  }
+
+  static String _formatsOf(List<Book> list) {
+    final set = <String>{};
+    for (final b in list) {
+      final f = b.format.trim().toUpperCase();
+      if (f.isNotEmpty) set.add(f);
+    }
+    final arr = set.toList()..sort();
+    return arr.join(', ');
+  }
+
+  static int _avgProgressPercent(List<Book> list) {
+    if (list.isEmpty) return 0;
+    final sum = list.fold<double>(
+      0,
+      (acc, b) => acc + b.readingProgressPercent,
+    );
+    return (sum / list.length * 100).round().clamp(0, 100);
+  }
+
+  static String _authorsSummary(List<Book> list, {int limit = 3}) {
+    final authors = <String>[];
+    for (final b in list) {
+      final a = b.author.trim();
+      if (a.isNotEmpty && !authors.contains(a)) authors.add(a);
+    }
+    if (authors.isEmpty) return '';
+    if (authors.length <= limit) return authors.join(', ');
+    return '${authors.take(limit).join(', ')} и ещё ${authors.length - limit}';
+  }
+
+  String _literatureAnnotation(List<Book> list) {
+    if (list.isEmpty) {
+      return 'Полка литературы пока пуста. Добавьте книги в форматах FB2, EPUB, '
+          'TXT или PDF — они появятся здесь.';
+    }
+    final n = list.length;
+    final formats = _formatsOf(list);
+    final authors = _authorsSummary(list);
+    final avg = _avgProgressPercent(list);
+    final finished =
+        list.where((b) => b.readingProgressPercent >= 0.995).length;
+    final out = StringBuffer()
+      ..write('$n ${_plural(n, 'книга', 'книги', 'книг')}');
+    if (formats.isNotEmpty) out.write(' • $formats');
+    out.write('. Художественные и нон-фикшн тексты');
+    if (authors.isNotEmpty) out.write(' от авторов: $authors');
+    out.write('. Средний прогресс коллекции — $avg%');
+    if (finished > 0) {
+      out.write(', дочитано до конца: $finished');
+    }
+    out.write('.');
+    return out.toString();
+  }
+
+  String _graphicsAnnotation(List<Book> list) {
+    if (list.isEmpty) {
+      return 'Графических произведений пока нет. Добавьте комиксы или мангу '
+          '(.cbz, .cbr, .zip, .rar) — они появятся здесь.';
+    }
+    final n = list.length;
+    final formats = _formatsOf(list);
+    final authors = _authorsSummary(list);
+    final avg = _avgProgressPercent(list);
+    final pages = list.fold<int>(0, (acc, b) => acc + b.totalPages);
+    final out = StringBuffer()
+      ..write('Комиксы, манга и графические романы — $n '
+          '${_plural(n, 'выпуск', 'выпуска', 'выпусков')}');
+    if (pages > 0) {
+      out.write(', всего $pages ${_plural(pages, 'страница', 'страницы', 'страниц')}');
+    }
+    if (formats.isNotEmpty) out.write(' • $formats');
+    out.write('.');
+    if (authors.isNotEmpty) out.write(' Авторы: $authors.');
+    out.write(' Средний прогресс чтения — $avg%.');
+    return out.toString();
+  }
+
+  List<_LibraryDirection> _buildDirections(List<Book> books) {
+    final lit = books.where((b) => !b.isComic).toList();
+    final art = books.where((b) => b.isComic).toList();
+    final dirs = <_LibraryDirection>[
+      _LibraryDirection(
+        key: 'lit',
+        title: 'Литература',
+        subtitle: 'Тексты, романы, нон-фикшн',
+        annotation: _literatureAnnotation(lit),
+        books: lit,
+        icon: Icons.auto_stories_outlined,
+        gradient: const [Color(0xFF3D2A1C), Color(0xFF1A1511)],
+        accent: const Color(0xFFE39A4A),
+      ),
+      _LibraryDirection(
+        key: 'art',
+        title: 'Графические произведения',
+        subtitle: 'Комиксы, манга, графические романы',
+        annotation: _graphicsAnnotation(art),
+        books: art,
+        icon: Icons.photo_library_outlined,
+        gradient: const [Color(0xFF1D2D3F), Color(0xFF12171E)],
+        accent: const Color(0xFF6DB3E8),
+      ),
+    ];
+    // Пустые направления не показываем, чтобы колода не крутила пустышки.
+    return dirs.where((d) => d.books.isNotEmpty).toList();
+  }
+
   String _groupStateKey(String title) => '${_groupMode.name}|$title';
 
   List<_LibraryRow> _buildLibraryRows(List<Book> books) {
@@ -1464,6 +1580,8 @@ class _LibraryScreenState extends State<LibraryScreen>
                 _groupChip('Циклы', _LibraryGroupMode.series, accent),
                 const SizedBox(width: 6),
                 _groupChip('Умные', _LibraryGroupMode.smart, accent),
+                const SizedBox(width: 6),
+                _groupChip('Направления', _LibraryGroupMode.direction, accent),
               ],
             ),
           ),
@@ -1571,6 +1689,50 @@ class _LibraryScreenState extends State<LibraryScreen>
                 b.author.toLowerCase().contains(query) ||
                 b.series.toLowerCase().contains(query);
           }).toList();
+    if (_groupMode == _LibraryGroupMode.direction) {
+      final dirs = _buildDirections(filtered);
+      if (dirs.isEmpty) {
+        return Column(
+          children: [
+            _buildLibraryHeader(accent, filtered),
+            Expanded(
+              child: Center(
+                child: Text(
+                  'Ничего не найдено по запросу «${_librarySearchController.text.trim()}»',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: Color(0xFFA89E93)),
+                ),
+              ),
+            ),
+          ],
+        );
+      }
+      final activeIndex = _directionIndex % dirs.length;
+      final active = dirs[activeIndex];
+      return Column(
+        children: [
+          _buildLibraryHeader(accent, filtered),
+          Expanded(
+            child: ListView(
+              padding: const EdgeInsets.fromLTRB(12, 6, 12, 92),
+              children: [
+                _DirectionDeck(
+                  key: const ValueKey('library_direction_deck'),
+                  directions: dirs,
+                  activeIndex: activeIndex,
+                  accent: accent,
+                  onChanged: (i) => setState(() => _directionIndex = i),
+                  coverBuilder: (book) => _buildBookCoverCard(book, accent),
+                ),
+                const SizedBox(height: 10),
+                for (final book in active.books)
+                  _buildBookCard(book, accent, p),
+              ],
+            ),
+          ),
+        ],
+      );
+    }
     final rows = _buildLibraryRows(filtered);
 
     return Column(
@@ -2015,5 +2177,492 @@ class _LibraryScreenState extends State<LibraryScreen>
         ),
       ],
     );
+  }
+}
+
+/// Направление коллекции в библиотеке (литература / графические произведения).
+class _LibraryDirection {
+  final String key;
+  final String title;
+  final String subtitle;
+  final String annotation;
+  final List<Book> books;
+  final IconData icon;
+  final List<Color> gradient;
+  final Color accent;
+
+  const _LibraryDirection({
+    required this.key,
+    required this.title,
+    required this.subtitle,
+    required this.annotation,
+    required this.books,
+    required this.icon,
+    required this.gradient,
+    required this.accent,
+  });
+}
+
+/// Колода направлений: карточки «перетасовываются» тем же движением,
+/// что и перелистывание комикса, а при остановке сверху появляется
+/// название коллекции и её краткое описание.
+class _DirectionDeck extends StatefulWidget {
+  final List<_LibraryDirection> directions;
+  final int activeIndex;
+  final Color accent;
+  final ValueChanged<int> onChanged;
+  final Widget Function(Book book) coverBuilder;
+
+  const _DirectionDeck({
+    super.key,
+    required this.directions,
+    required this.activeIndex,
+    required this.accent,
+    required this.onChanged,
+    required this.coverBuilder,
+  });
+
+  @override
+  State<_DirectionDeck> createState() => _DirectionDeckState();
+}
+
+class _DirectionDeckState extends State<_DirectionDeck>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+  bool _animating = false;
+  int _targetIndex = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 900),
+    );
+    _controller.addStatusListener((status) {
+      if (status != AnimationStatus.completed) return;
+      final target = _targetIndex;
+      _animating = false;
+      _controller.value = 0;
+      if (!mounted) return;
+      HapticFeedback.mediumImpact();
+      widget.onChanged(target);
+    });
+    // Автоматически перемешиваем колоду при входе в раздел.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      Future.delayed(const Duration(milliseconds: 420), () {
+        if (mounted) _shuffle();
+      });
+    });
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _shuffle() {
+    if (_animating || _controller.isAnimating) return;
+    final n = widget.directions.length;
+    if (n < 2) return;
+    final current = widget.activeIndex.clamp(0, n - 1).toInt();
+    _targetIndex = (current + 1) % n;
+    _animating = true;
+    _controller.forward(from: 0);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dirs = widget.directions;
+    if (dirs.isEmpty) return const SizedBox.shrink();
+    final n = dirs.length;
+    final active = widget.activeIndex.clamp(0, n - 1).toInt();
+    final activeDir = dirs[active];
+    final canShuffle = n > 1;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        AnimatedSwitcher(
+          duration: const Duration(milliseconds: 320),
+          switchInCurve: Curves.easeOutCubic,
+          switchOutCurve: Curves.easeInCubic,
+          transitionBuilder: (child, anim) {
+            return FadeTransition(
+              opacity: anim,
+              child: SlideTransition(
+                position: Tween<Offset>(
+                  begin: const Offset(0, 0.22),
+                  end: Offset.zero,
+                ).animate(anim),
+                child: child,
+              ),
+            );
+          },
+          child: Column(
+            key: ValueKey('dir_title_${activeDir.key}'),
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(activeDir.icon, size: 18, color: activeDir.accent),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: Text(
+                      activeDir.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w800,
+                        color: Color(0xFFF3ECE4),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 2),
+              Text(
+                activeDir.subtitle,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  color: Color(0xFFA89E93),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 8),
+        GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: canShuffle ? _shuffle : null,
+          child: SizedBox(
+            height: 196,
+            child: LayoutBuilder(
+              builder: (context, c) {
+                final cardW = math.min(c.maxWidth - 28, 340.0);
+                const cardH = 176.0;
+                return AnimatedBuilder(
+                  animation: _controller,
+                  builder: (context, _) {
+                    final p = _controller.value;
+                    final animating = _animating && canShuffle;
+                    final out = animating
+                        ? Curves.easeInCubic
+                            .transform((p / 0.62).clamp(0.0, 1.0))
+                        : 0.0;
+                    final rise = animating
+                        ? Curves.easeOutCubic
+                            .transform(((p - 0.18) / 0.82).clamp(0.0, 1.0))
+                        : 0.0;
+                    final children = <Widget>[];
+                    // Рисуем от самой глубокой карты к верхней.
+                    for (var depth = n - 1; depth >= 0; depth--) {
+                      final dirIndex = (active + depth) % n;
+                      final dir = dirs[dirIndex];
+                      double scale;
+                      double dy;
+                      double darkness;
+                      double tx = 0;
+                      double rot = 0;
+                      double opacity = 1;
+                      if (depth == 0) {
+                        scale = animating ? 1 - 0.07 * out : 1.0;
+                        dy = animating ? -8 * out : 0.0;
+                        darkness = 0.0;
+                        tx = out * (cardW * 1.15);
+                        rot = out * 0.14;
+                        opacity = 1 - 0.15 * out;
+                      } else {
+                        final eff = animating
+                            ? (depth - rise).clamp(0.0, 4.0)
+                            : depth.toDouble();
+                        scale = 1 - 0.06 * eff;
+                        dy = 12 * eff;
+                        darkness = (0.32 * eff).clamp(0.0, 0.5);
+                      }
+                      children.add(
+                        Transform.translate(
+                          offset: Offset(tx, dy),
+                          child: Transform.rotate(
+                            angle: rot,
+                            child: Transform.scale(
+                              scale: scale,
+                              child: Opacity(
+                                opacity: opacity.clamp(0.0, 1.0),
+                                child: _DirectionCard(
+                                  direction: dir,
+                                  width: cardW,
+                                  height: cardH,
+                                  darkness: darkness,
+                                  coverBuilder: widget.coverBuilder,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                    }
+                    return Stack(
+                      alignment: Alignment.center,
+                      clipBehavior: Clip.none,
+                      children: children,
+                    );
+                  },
+                );
+              },
+            ),
+          ),
+        ),
+        const SizedBox(height: 8),
+        AnimatedSwitcher(
+          duration: const Duration(milliseconds: 320),
+          switchInCurve: Curves.easeOutCubic,
+          switchOutCurve: Curves.easeInCubic,
+          transitionBuilder: (child, anim) {
+            return FadeTransition(
+              opacity: anim,
+              child: SlideTransition(
+                position: Tween<Offset>(
+                  begin: const Offset(0, -0.12),
+                  end: Offset.zero,
+                ).animate(anim),
+                child: child,
+              ),
+            );
+          },
+          child: Container(
+            key: ValueKey('dir_desc_${activeDir.key}'),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+            decoration: BoxDecoration(
+              color: const Color(0xFF1C1815),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: Colors.white.withOpacity(0.06)),
+            ),
+            child: Text(
+              activeDir.annotation,
+              style: const TextStyle(
+                fontSize: 12.5,
+                height: 1.35,
+                color: Color(0xFFCFC5BA),
+              ),
+            ),
+          ),
+        ),
+        Row(
+          children: [
+            for (var i = 0; i < n; i++)
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 220),
+                margin: const EdgeInsets.only(right: 5),
+                width: i == active ? 18 : 7,
+                height: 7,
+                decoration: BoxDecoration(
+                  color: i == active
+                      ? dirs[i].accent
+                      : Colors.white.withOpacity(0.22),
+                  borderRadius: BorderRadius.circular(99),
+                ),
+              ),
+            const Spacer(),
+            TextButton.icon(
+              onPressed: canShuffle && !_animating ? _shuffle : null,
+              icon: const Icon(Icons.shuffle_rounded, size: 16),
+              label: const Text('Перемешать'),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+class _DirectionCard extends StatelessWidget {
+  final _LibraryDirection direction;
+  final double width;
+  final double height;
+  final double darkness;
+  final Widget Function(Book book) coverBuilder;
+
+  const _DirectionCard({
+    required this.direction,
+    required this.width,
+    required this.height,
+    required this.darkness,
+    required this.coverBuilder,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final d = direction;
+    final covers = d.books.take(3).toList();
+    final countLabel =
+        '${d.books.length} ${LibraryScreenFormat.pluralBooks(d.books.length)}';
+    return SizedBox(
+      width: width,
+      height: height,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: d.gradient,
+          ),
+          borderRadius: BorderRadius.circular(22),
+          border: Border.all(color: d.accent.withOpacity(0.35)),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withOpacity(0.45),
+              blurRadius: 20,
+              offset: const Offset(0, 9),
+            ),
+          ],
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(22),
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              Positioned(
+                right: -36,
+                top: -36,
+                child: Container(
+                  width: 150,
+                  height: 150,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: d.accent.withOpacity(0.10),
+                  ),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(18, 16, 12, 14),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.all(6),
+                                decoration: BoxDecoration(
+                                  color: d.accent.withOpacity(0.16),
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Icon(
+                                  d.icon,
+                                  size: 16,
+                                  color: d.accent,
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 9,
+                                  vertical: 4,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: Colors.black.withOpacity(0.28),
+                                  borderRadius: BorderRadius.circular(99),
+                                ),
+                                child: Text(
+                                  countLabel,
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: d.accent,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const Spacer(),
+                          Text(
+                            d.title,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 17,
+                              fontWeight: FontWeight.w800,
+                              height: 1.15,
+                              color: Color(0xFFF3ECE4),
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            d.subtitle,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              height: 1.2,
+                              color: Color(0xFFA89E93),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    SizedBox(
+                      width: 108,
+                      child: covers.isEmpty
+                          ? Center(
+                              child: Icon(
+                                d.icon,
+                                size: 40,
+                                color: d.accent.withOpacity(0.6),
+                              ),
+                            )
+                          : Stack(
+                              clipBehavior: Clip.none,
+                              children: [
+                                for (var i = 0; i < covers.length; i++)
+                                  Positioned(
+                                    left: 2.0 + i * 24,
+                                    top: 26.0 - (i == 1 ? 8 : 0),
+                                    child: Transform.rotate(
+                                      angle: (i - (covers.length - 1) / 2) *
+                                          0.13,
+                                      child: SizedBox(
+                                        width: 64,
+                                        height: 92,
+                                        child: coverBuilder(covers[i]),
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                    ),
+                  ],
+                ),
+              ),
+              if (darkness > 0.001)
+                IgnorePointer(
+                  child: ColoredBox(
+                    color: Colors.black.withOpacity(darkness),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Небольшой помощник для подписи количества книг на карточке.
+class LibraryScreenFormat {
+  static String pluralBooks(int n) {
+    final m10 = n.abs() % 10;
+    final m100 = n.abs() % 100;
+    if (m10 == 1 && m100 != 11) return 'книга';
+    if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return 'книги';
+    return 'книг';
   }
 }
