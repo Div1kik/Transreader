@@ -137,6 +137,20 @@ jobs:
               )
           open(path, 'w', encoding='utf-8').write(s)
           print('Patched', path)
+
+          # flutter create генерирует MainActivity с пакетом по имени проекта
+          # (com.example.book_translator). Манифест же разрешает .MainActivity
+          # относительно namespace/applicationId, поэтому без синхронизации
+          # пакета приложение падает при запуске (ClassNotFoundException).
+          import glob
+          for src in glob.glob('android/app/src/main/**/MainActivity.*', recursive=True):
+              t = open(src, encoding='utf-8').read()
+              t2 = re.sub(r'^package\s+[A-Za-z0-9_.]+', 'package ' + APP_ID, t, count=1, flags=re.M)
+              if t2 != t:
+                  open(src, 'w', encoding='utf-8').write(t2)
+              for line in t2.splitlines():
+                  if line.startswith('package '):
+                      print('Patched package in', src, '->', line.strip())
           PY
 
       - name: Configure Android NDK 27 and R8 rules
