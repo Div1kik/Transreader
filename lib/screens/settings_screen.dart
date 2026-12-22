@@ -3,8 +3,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../db/book_database.dart';
+import '../services/neural_translator_service.dart';
 import '../services/offline_translator_service.dart';
 import '../services/settings_service.dart';
+import '../services/sync_service.dart';
 
 class _ProviderWizardStep {
   final String fixedId;
@@ -62,6 +64,24 @@ class _SettingsScreenState extends State<SettingsScreen>
   bool _offlineModelReady = false;
   bool _backupBusy = false;
 
+  // Офлайн-нейроперевод (OPUS-MT / ONNX)
+  final Map<String, bool> _neuralInstalled = {};
+  final Map<String, String> _neuralProgress = {};
+  final Map<String, double> _neuralFraction = {};
+  final Set<String> _neuralDownloading = {};
+
+  // Синхронизация
+  late TextEditingController _syncUrlCtrl;
+  late TextEditingController _syncUserCtrl;
+  late TextEditingController _syncPassCtrl;
+  bool _syncLoggedIn = false;
+  bool _syncAuto = false;
+  bool _syncBusy = false;
+  bool _syncObscurePass = true;
+  String _syncUsername = '';
+  String? _syncStatusText;
+  int _syncLastAt = 0;
+
   bool _waitingForClipboardKey = false;
   bool _wizardActive = false;
   int _wizardStepIndex = 0;
@@ -76,8 +96,12 @@ class _SettingsScreenState extends State<SettingsScreen>
   static const List<String> _defaultGroqModels = [
     'llama-3.3-70b-versatile',
     'openai/gpt-oss-120b',
+    'llama-3.1-8b-instant',
     'openai/gpt-oss-20b',
     'meta-llama/llama-4-scout-17b-16e-instruct',
+    'meta-llama/llama-4-maverick-17b-128e-instruct',
+    'qwen/qwen3-32b',
+    'moonshotai/kimi-k2-instruct',
   ];
 
   static const List<String> _defaultGeminiModels =
@@ -85,8 +109,11 @@ class _SettingsScreenState extends State<SettingsScreen>
 
   static const List<String> _defaultOpenRouterModels = [
     'meta-llama/llama-3.3-70b-instruct:free',
+    'deepseek/deepseek-chat-v3-0324:free',
+    'qwen/qwen3-235b-a22b:free',
     'google/gemma-3-27b-it:free',
     'mistralai/mistral-small-3.1-24b-instruct:free',
+    'meta-llama/llama-4-scout:free',
   ];
 
   static const List<_ProviderWizardStep> _wizardSteps = [
@@ -167,6 +194,125 @@ class _SettingsScreenState extends State<SettingsScreen>
         .toList();
 
     _checkOfflineModel();
+    _refreshNeuralStatus();
+    _syncUrlCtrl = TextEditingController(text: 'http://10.117.95.168:8081');
+    _syncUserCtrl = TextEditingController();
+    _syncPassCtrl = TextEditingController();
+    _loadSyncState();
+  }
+
+  Future<void> _loadSyncState() async {
+    final svc = SyncService.instance;
+    await svc.load();
+    if (!mounted) return;
+    setState(() {
+      _syncUrlCtrl.text = svc.serverUrl.isNotEmpty
+          ? svc.serverUrl
+          : _syncUrlCtrl.text;
+      _syncUserCtrl.text = svc.username;
+      _syncLoggedIn = svc.isLoggedIn;
+      _syncAuto = svc.autoSync;
+      _syncUsername = svc.username;
+      _syncLastAt = svc.lastSyncAt;
+    });
+  }
+
+  String _formatSyncTime(int ms) {
+    if (ms <= 0) return '';
+    final dt = DateTime.fromMillisecondsSinceEpoch(ms);
+    String two(int v) => v.toString().padLeft(2, '0');
+    return '${two(dt.day)}.${two(dt.month)}.${dt.year} ${two(dt.hour)}:${two(dt.minute)}';
+  }
+
+  Future<void> _syncAuth({required bool register}) async {
+    final url = _syncUrlCtrl.text.trim();
+    final user = _syncUserCtrl.text.trim();
+    final pass = _syncPassCtrl.text;
+    if (url.isEmpty || user.isEmpty || pass.isEmpty) {
+      setState(
+        () => _syncStatusText = 'Заполните адрес сервера, логин и пароль',
+      );
+      return;
+    }
+    setState(() {
+      _syncBusy = true;
+      _syncStatusText = register ? 'Регистрация...' : 'Вход...';
+    });
+    final svc = SyncService.instance;
+    try {
+      if (register) {
+        await svc.register(url: url, username: user, password: pass);
+      } else {
+        await svc.login(url: url, username: user, password: pass);
+      }
+      if (!mounted) return;
+      setState(() {
+        _syncLoggedIn = true;
+        _syncUsername = svc.username;
+        _syncPassCtrl.clear();
+        _syncStatusText = 'Выполняется первая синхронизация...';
+      });
+      final result = await svc.syncNow(
+        onStatus: (status) {
+          if (mounted) setState(() => _syncStatusText = status);
+        },
+      );
+      if (!mounted) return;
+      setState(() {
+        _syncBusy = false;
+        _syncStatusText = result.message;
+        _syncLastAt = svc.lastSyncAt;
+        _syncAuto = svc.autoSync;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(result.message)),
+      );
+    } on SyncException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _syncBusy = false;
+        _syncStatusText = e.message;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _syncBusy = false;
+        _syncStatusText = 'Ошибка: $e';
+      });
+    }
+  }
+
+  Future<void> _runSyncNow() async {
+    setState(() {
+      _syncBusy = true;
+      _syncStatusText = 'Синхронизация...';
+    });
+    final res = await SyncService.instance.syncNow(
+      onStatus: (status) {
+        if (mounted) setState(() => _syncStatusText = status);
+      },
+    );
+    if (!mounted) return;
+    setState(() {
+      _syncBusy = false;
+      _syncStatusText = res.message;
+      _syncLastAt = SyncService.instance.lastSyncAt;
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(res.message)),
+    );
+  }
+
+  Future<void> _syncLogout() async {
+    setState(() => _syncBusy = true);
+    await SyncService.instance.logout();
+    if (!mounted) return;
+    setState(() {
+      _syncBusy = false;
+      _syncLoggedIn = false;
+      _syncUsername = '';
+      _syncStatusText = 'Вы вышли из аккаунта синхронизации';
+    });
   }
 
   @override
@@ -571,6 +717,72 @@ class _SettingsScreenState extends State<SettingsScreen>
     }
   }
 
+  Future<void> _refreshNeuralStatus() async {
+    for (final model in NeuralTranslatorService.models) {
+      final ok = await NeuralTranslatorService.instance.isInstalled(model.id);
+      if (!mounted) return;
+      setState(() => _neuralInstalled[model.id] = ok);
+    }
+  }
+
+  Future<void> _downloadNeuralModel(NeuralModelInfo model) async {
+    if (_neuralDownloading.contains(model.id)) return;
+    setState(() {
+      _neuralDownloading.add(model.id);
+      _neuralFraction[model.id] = 0;
+      _neuralProgress[model.id] = 'Подготовка загрузки...';
+    });
+    try {
+      await NeuralTranslatorService.instance.downloadModel(
+        model.id,
+        onProgress: (fraction, label) {
+          if (!mounted) return;
+          setState(() {
+            _neuralFraction[model.id] = fraction;
+            _neuralProgress[model.id] =
+                '${(fraction * 100).round()}% • $label';
+          });
+        },
+      );
+      if (!mounted) return;
+      setState(() {
+        _neuralInstalled[model.id] = true;
+        _neuralProgress.remove(model.id);
+        _neuralFraction.remove(model.id);
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Нейромодель «${model.title}» готова к работе')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _neuralProgress.remove(model.id);
+        _neuralFraction.remove(model.id);
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 7),
+          content: Text(e.toString().replaceFirst('Exception: ', '')),
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _neuralDownloading.remove(model.id));
+      }
+    }
+  }
+
+  Future<void> _deleteNeuralModel(NeuralModelInfo model) async {
+    try {
+      await NeuralTranslatorService.instance.deleteModel(model.id);
+    } catch (_) {}
+    if (!mounted) return;
+    setState(() => _neuralInstalled[model.id] = false);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('Нейромодель «${model.title}» удалена')),
+    );
+  }
+
   Future<void> _handleExportBackup() async {
     setState(() => _backupBusy = true);
     try {
@@ -660,7 +872,187 @@ class _SettingsScreenState extends State<SettingsScreen>
     _geminiModelsCtrl.dispose();
     _openRouterKeyCtrl.dispose();
     _openRouterModelsCtrl.dispose();
+    _syncUrlCtrl.dispose();
+    _syncUserCtrl.dispose();
+    _syncPassCtrl.dispose();
     super.dispose();
+  }
+
+  Widget _buildSyncCard(Color accent) {
+    final lastText = _syncLastAt > 0
+        ? 'Последняя синхронизация: ${_formatSyncTime(_syncLastAt)}'
+        : 'Синхронизация ещё не выполнялась';
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.cloud_sync_outlined, color: accent),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text(
+                    'Синхронизация с сервером',
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            const Text(
+              'Прогресс чтения, заметки, словарь и переводы сохраняются на вашем сервере и подтягиваются на другом устройстве или после переустановки.',
+              style: TextStyle(fontSize: 13, color: Color(0xFFA89E93)),
+            ),
+            const SizedBox(height: 12),
+            if (!_syncLoggedIn) ...[
+              TextField(
+                controller: _syncUrlCtrl,
+                keyboardType: TextInputType.url,
+                decoration: const InputDecoration(
+                  labelText: 'Адрес сервера',
+                  hintText: 'http://10.117.95.168:8081',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _syncUserCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Логин',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _syncPassCtrl,
+                obscureText: _syncObscurePass,
+                decoration: InputDecoration(
+                  labelText: 'Пароль',
+                  border: const OutlineInputBorder(),
+                  suffixIcon: IconButton(
+                    icon: Icon(
+                      _syncObscurePass
+                          ? Icons.visibility_outlined
+                          : Icons.visibility_off_outlined,
+                    ),
+                    onPressed: () => setState(
+                      () => _syncObscurePass = !_syncObscurePass,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: _syncBusy
+                          ? null
+                          : () => _syncAuth(register: false),
+                      icon: const Icon(Icons.login, size: 18),
+                      label: const Text('Войти'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: _syncBusy
+                          ? null
+                          : () => _syncAuth(register: true),
+                      icon: const Icon(Icons.person_add_alt, size: 18),
+                      label: const Text('Регистрация'),
+                    ),
+                  ),
+                ],
+              ),
+            ] else ...[
+              Row(
+                children: [
+                  Icon(Icons.check_circle, color: accent, size: 18),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      'Вошли как $_syncUsername',
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w600,
+                        fontSize: 13.5,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: _syncBusy ? null : _syncLogout,
+                    child: const Text('Выйти'),
+                  ),
+                ],
+              ),
+              Text(
+                'Сервер: ${SyncService.normalizeUrl(SyncService.instance.serverUrl)}',
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: Color(0xFFA89E93),
+                ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                lastText,
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: Color(0xFFA89E93),
+                ),
+              ),
+              SwitchListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                activeColor: accent,
+                title: const Text(
+                  'Автосинхронизация при запуске',
+                  style: TextStyle(fontSize: 13.5),
+                ),
+                value: _syncAuto,
+                onChanged: (v) async {
+                  setState(() => _syncAuto = v);
+                  SyncService.instance.autoSync = v;
+                  await SyncService.instance.save();
+                },
+              ),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  onPressed: _syncBusy ? null : _runSyncNow,
+                  icon: _syncBusy
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.sync, size: 18),
+                  label: Text(
+                    _syncBusy ? 'Синхронизация...' : 'Синхронизировать сейчас',
+                  ),
+                ),
+              ),
+            ],
+            if (_syncStatusText != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 10),
+                child: Text(
+                  _syncStatusText!,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: accent,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
   }
 
   Widget _buildDedicatedProviderBox({
@@ -1136,6 +1528,154 @@ class _SettingsScreenState extends State<SettingsScreen>
                 children: [
                   Row(
                     children: [
+                      Icon(Icons.psychology_outlined, color: accent),
+                      const SizedBox(width: 8),
+                      const Expanded(
+                        child: Text(
+                          'Офлайн-нейроперевод (OPUS-MT)',
+                          style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                      Switch(
+                        activeColor: accent,
+                        value: _engineMode ==
+                            TranslationEngineMode.offlineNeural,
+                        onChanged: (val) {
+                          setState(() {
+                            _engineMode = val
+                                ? TranslationEngineMode.offlineNeural
+                                : TranslationEngineMode.groqCloud;
+                          });
+                        },
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    'Локальная нейросеть MarianMT работает прямо на устройстве через ONNX Runtime — без интернета и API-ключей. Поддерживаются направления EN↔RU; для остальных языков автоматически используется ML Kit. Нейросеть медленнее ML Kit, лучше всего подходит для коротких фрагментов и реплик в комиксах.',
+                    style: TextStyle(fontSize: 13, color: Color(0xFFA89E93)),
+                  ),
+                  const SizedBox(height: 12),
+                  for (final model in NeuralTranslatorService.models)
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF191613),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: Colors.white12),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      model.title,
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 13.5,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      _neuralDownloading.contains(model.id)
+                                          ? (_neuralProgress[model.id] ??
+                                              'Загрузка...')
+                                          : (_neuralInstalled[model.id] ==
+                                                  true
+                                              ? 'Скачана • ~${model.approxSizeLabel}'
+                                              : 'Не скачана • ~${model.approxSizeLabel}'),
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        color: _neuralDownloading
+                                                .contains(model.id)
+                                            ? accent
+                                            : (_neuralInstalled[model.id] ==
+                                                    true
+                                                ? Colors.greenAccent
+                                                : const Color(0xFFA89E93)),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              if (_neuralInstalled[model.id] == true &&
+                                  !_neuralDownloading.contains(model.id))
+                                IconButton(
+                                  icon: const Icon(
+                                    Icons.delete_outline,
+                                    size: 18,
+                                    color: Colors.redAccent,
+                                  ),
+                                  tooltip: 'Удалить модель',
+                                  onPressed: () => _deleteNeuralModel(model),
+                                ),
+                              OutlinedButton.icon(
+                                onPressed:
+                                    _neuralDownloading.contains(model.id)
+                                        ? null
+                                        : () => _downloadNeuralModel(model),
+                                icon: _neuralDownloading.contains(model.id)
+                                    ? const SizedBox(
+                                        width: 14,
+                                        height: 14,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                        ),
+                                      )
+                                    : const Icon(Icons.download, size: 16),
+                                label: Text(
+                                  _neuralDownloading.contains(model.id)
+                                      ? 'Загрузка'
+                                      : (_neuralInstalled[model.id] == true
+                                          ? 'Проверить'
+                                          : 'Скачать'),
+                                ),
+                              ),
+                            ],
+                          ),
+                          if (_neuralDownloading.contains(model.id)) ...[
+                            const SizedBox(height: 8),
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(3),
+                              child: LinearProgressIndicator(
+                                value: _neuralFraction[model.id] ?? 0,
+                                minHeight: 4,
+                                backgroundColor: Colors.white12,
+                                color: accent,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  const Text(
+                    'Файлы моделей загружаются с HuggingFace (~112 МБ на направление). Если HuggingFace недоступен без VPN — включите VPN на время загрузки.',
+                    style: TextStyle(fontSize: 11.5, color: Color(0xFFA89E93)),
+                  ),
+                ],
+              ),
+            ),
+          ),
+
+          const SizedBox(height: 12),
+
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
                       Icon(Icons.backup_outlined, color: accent),
                       const SizedBox(width: 8),
                       const Expanded(
@@ -1181,6 +1721,10 @@ class _SettingsScreenState extends State<SettingsScreen>
 
           const SizedBox(height: 12),
 
+          _buildSyncCard(accent),
+
+          const SizedBox(height: 12),
+
           Card(
             child: Padding(
               padding: const EdgeInsets.all(16),
@@ -1190,6 +1734,9 @@ class _SettingsScreenState extends State<SettingsScreen>
                 decoration: const InputDecoration(
                   labelText: 'Язык перевода',
                   hintText: 'Russian',
+                  helperText:
+                      'Офлайн-словарь ML Kit: Russian, English, Ukrainian, German, French, Spanish, Italian, Portuguese, Polish, Czech, Dutch, Turkish, Arabic, Hindi, Chinese, Japanese, Korean и др.',
+                  helperMaxLines: 3,
                   border: OutlineInputBorder(),
                 ),
               ),

@@ -5,6 +5,7 @@ enum TranslationEngineMode {
   groqCloud,
   offlineLocal,
   customApi,
+  offlineNeural,
 }
 
 enum TranslationStyleMode {
@@ -99,6 +100,7 @@ class TranslatorSettings {
     this.model = 'llama-3.3-70b-versatile',
     this.fallbackModels = const [
       'openai/gpt-oss-120b',
+      'llama-3.1-8b-instant',
       'openai/gpt-oss-20b',
       'meta-llama/llama-4-scout-17b-16e-instruct',
     ],
@@ -233,6 +235,7 @@ class SettingsService {
     final savedFallbacks = prefs.getStringList(_kFallbacks) ??
         const [
           'openai/gpt-oss-120b',
+          'llama-3.1-8b-instant',
           'openai/gpt-oss-20b',
           'meta-llama/llama-4-scout-17b-16e-instruct',
         ];

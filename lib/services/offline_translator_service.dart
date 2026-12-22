@@ -7,19 +7,129 @@ class OfflineTranslatorService {
   final OnDeviceTranslatorModelManager _modelManager =
       OnDeviceTranslatorModelManager();
 
+  static const List<String> supportedLanguageNames = [
+    'Russian',
+    'English',
+    'Ukrainian',
+    'German',
+    'French',
+    'Spanish',
+    'Italian',
+    'Portuguese',
+    'Polish',
+    'Czech',
+    'Slovak',
+    'Dutch',
+    'Danish',
+    'Swedish',
+    'Norwegian',
+    'Finnish',
+    'Hungarian',
+    'Romanian',
+    'Greek',
+    'Turkish',
+    'Arabic',
+    'Hindi',
+    'Bengali',
+    'Indonesian',
+    'Thai',
+    'Vietnamese',
+    'Chinese',
+    'Japanese',
+    'Korean',
+  ];
+
   TranslateLanguage _mapTargetLang(String targetLanguage) {
     final lower = targetLanguage.toLowerCase();
     if (lower.contains('english') || lower.contains('англ')) {
       return TranslateLanguage.english;
     }
-    if (lower.contains('german') || lower.contains('немец')) {
+    if (lower.contains('ukrain') || lower.contains('укра')) {
+      return TranslateLanguage.ukrainian;
+    }
+    if (lower.contains('german') ||
+        lower.contains('deutsch') ||
+        lower.contains('немец')) {
       return TranslateLanguage.german;
     }
-    if (lower.contains('french') || lower.contains('франц')) {
+    if (lower.contains('french') ||
+        lower.contains('franc') ||
+        lower.contains('франц')) {
       return TranslateLanguage.french;
     }
     if (lower.contains('spanish') || lower.contains('испан')) {
       return TranslateLanguage.spanish;
+    }
+    if (lower.contains('italian') || lower.contains('итал')) {
+      return TranslateLanguage.italian;
+    }
+    if (lower.contains('portug') || lower.contains('порт')) {
+      return TranslateLanguage.portuguese;
+    }
+    if (lower.contains('polish') || lower.contains('поль')) {
+      return TranslateLanguage.polish;
+    }
+    if (lower.contains('czech') || lower.contains('чеш')) {
+      return TranslateLanguage.czech;
+    }
+    if (lower.contains('slovak') || lower.contains('словац')) {
+      return TranslateLanguage.slovak;
+    }
+    if (lower.contains('dutch') || lower.contains('нидер')) {
+      return TranslateLanguage.dutch;
+    }
+    if (lower.contains('danish') || lower.contains('дат')) {
+      return TranslateLanguage.danish;
+    }
+    if (lower.contains('swedish') || lower.contains('швед')) {
+      return TranslateLanguage.swedish;
+    }
+    if (lower.contains('norwegian') || lower.contains('норв')) {
+      return TranslateLanguage.norwegian;
+    }
+    if (lower.contains('finnish') || lower.contains('фин')) {
+      return TranslateLanguage.finnish;
+    }
+    if (lower.contains('hungarian') || lower.contains('венг')) {
+      return TranslateLanguage.hungarian;
+    }
+    if (lower.contains('romanian') || lower.contains('румын')) {
+      return TranslateLanguage.romanian;
+    }
+    if (lower.contains('greek') || lower.contains('греч')) {
+      return TranslateLanguage.greek;
+    }
+    if (lower.contains('turkish') || lower.contains('турец')) {
+      return TranslateLanguage.turkish;
+    }
+    if (lower.contains('arabic') || lower.contains('араб')) {
+      return TranslateLanguage.arabic;
+    }
+    if (lower.contains('hindi') || lower.contains('хинди')) {
+      return TranslateLanguage.hindi;
+    }
+    if (lower.contains('bengali') || lower.contains('бенг')) {
+      return TranslateLanguage.bengali;
+    }
+    if (lower.contains('indonesian') || lower.contains('индон')) {
+      return TranslateLanguage.indonesian;
+    }
+    if (lower.contains('thai') ||
+        lower.contains('тай') ||
+        lower.contains('таиланд')) {
+      return TranslateLanguage.thai;
+    }
+    if (lower.contains('vietnam') || lower.contains('вьет')) {
+      return TranslateLanguage.vietnamese;
+    }
+    if (lower.contains('chinese') || lower.contains('китай')) {
+      return TranslateLanguage.chinese;
+    }
+    if (lower.contains('japanese') || lower.contains('япон')) {
+      return TranslateLanguage.japanese;
+    }
+    if (lower.contains('korean') || lower.contains('корей')) {
+      return TranslateLanguage.korean;
     }
     return TranslateLanguage.russian;
   }

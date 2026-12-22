@@ -25,6 +25,10 @@ dependencies:
   url_launcher: ^6.3.1
   app_links: ^6.4.0
   crypto: ^3.0.6
+  photo_view: ^0.15.0
+  flutter_tts: ^4.2.5
+  onnxruntime: ^1.4.1
+  ffi: ^2.1.0
 
 dev_dependencies:
   flutter_test:

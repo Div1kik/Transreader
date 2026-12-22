@@ -4,6 +4,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../db/book_database.dart';
 import '../main.dart';
 import '../models/book_models.dart';
@@ -12,7 +13,28 @@ import '../services/offline_translator_service.dart';
 import '../services/settings_service.dart';
 import '../services/translation_queue.dart';
 import '../services/translator_service.dart';
+import '../services/tts_service.dart';
+import '../utils/highlight_matcher.dart';
+import '../utils/text_sentences.dart';
 import '../widgets/book_page_view.dart';
+
+class _TtsUnit {
+  final int chapterIndex;
+  final int paragraphOrder;
+  final int start;
+  final int end;
+  final String text;
+  final bool spokenIsOriginal;
+
+  const _TtsUnit({
+    required this.chapterIndex,
+    required this.paragraphOrder,
+    required this.start,
+    required this.end,
+    required this.text,
+    required this.spokenIsOriginal,
+  });
+}
 
 class _ScrollStreamEntry {
   final int chapterIndex;
@@ -58,13 +80,22 @@ class ReaderScreen extends StatefulWidget {
   State<ReaderScreen> createState() => _ReaderScreenState();
 }
 
-class _ReaderScreenState extends State<ReaderScreen> {
+class _ReaderScreenState extends State<ReaderScreen>
+    with WidgetsBindingObserver {
   static const int _lastPageSentinel = -1;
   static const MethodChannel _volumeKeyChannel =
       MethodChannel('transreader/volume_keys');
 
+  static const List<int> _highlightPalette = [
+    0xFFFFD54F, // жёлтый
+    0xFF81C784, // зелёный
+    0xFF64B5F6, // голубой
+    0xFFF06292, // розовый
+  ];
+
   List<Chapter> _chapters = [];
   List<ParagraphItem> _paragraphs = [];
+  int _paragraphsChapterIndex = -1;
   List<BookBookmark> _bookmarks = [];
 
   // Бесшовный поток глав для режима прокрутки
@@ -75,6 +106,21 @@ class _ReaderScreenState extends State<ReaderScreen> {
   int _currentChapterIndex = 0;
   int _currentPageInChapter = 0;
   double _currentScrollOffset = 0.0;
+
+  // Якорь позиции чтения: не зависит от режима (прокрутка/страницы).
+  // -1 означает «ещё не известен» (старые сохранения, только pageIndex).
+  int _anchorParagraphOrder = -1;
+  double _anchorParagraphFraction = 0.0;
+
+  // Ключи элементов потока прокрутки — нужны для точного отслеживания
+  // видимого абзаца и перехода к нему.
+  final Map<String, GlobalKey> _scrollEntryKeys = {};
+  final GlobalKey _scrollViewportKey = GlobalKey();
+  bool _isRestoringScrollPosition = false;
+  bool _scrollTapHandled = false;
+  DateTime? _scrollTapDownTime;
+  Offset? _scrollTapDownPos;
+
   bool _loadingChapter = true;
   bool _showControls = true;
   String _scrollSelectedText = '';
@@ -113,6 +159,35 @@ class _ReaderScreenState extends State<ReaderScreen> {
 
   StreamSubscription<TranslationProgress>? _progressSub;
   Timer? _saveProgressDebounce;
+
+  // Статистика чтения
+  Timer? _readingTimer;
+  DateTime _lastReadingTick = DateTime.now();
+  bool _isReadingSessionActive = true;
+  int _pendingReadingSeconds = 0;
+  int _pendingReadingPages = 0;
+  int? _lastCountedPage;
+  int? _lastCountedChapter;
+  double _lastPagingScrollOffset = 0.0;
+  double _scrollDistanceForPaging = 0.0;
+
+  // Озвучка (TTS)
+  final TtsService _ttsService = TtsService();
+  bool _ttsPlaying = false;
+  int _ttsSession = 0;
+  _TtsUnit? _ttsCurrentUnit;
+  double _ttsSpeed = 1.0;
+  String _ttsVoiceLocale = '';
+  String _ttsVoiceName = '';
+  bool _ttsFollow = true;
+  bool _ttsAutoNext = true;
+  List<TtsVoiceOption> _ttsVoices = [];
+  bool _ttsVoicesLoading = false;
+  int? _ttsActiveChapter;
+  int? _ttsActiveOrder;
+  bool _ttsActiveIsOriginal = false;
+  int? _ttsActiveStart;
+  int? _ttsActiveEnd;
 
   static const Set<String> _ignoredHelperWords = {
     'the',
@@ -169,10 +244,13 @@ class _ReaderScreenState extends State<ReaderScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _settings = widget.initialSettings;
     _currentChapterIndex = widget.book.lastChapterIndex;
     _currentPageInChapter = widget.book.lastPageIndex;
     _currentScrollOffset = widget.book.lastScrollOffset;
+    _anchorParagraphOrder = widget.book.lastParagraphOrder;
+    _anchorParagraphFraction = widget.book.lastParagraphFraction;
     _specificChapterIndex = widget.book.lastChapterIndex;
     _currentBrightness =
         GlobalScreenOverlayController.instance.screenBrightness.value;
@@ -194,6 +272,10 @@ class _ReaderScreenState extends State<ReaderScreen> {
     });
 
     _initData();
+    _lastReadingTick = DateTime.now();
+    _readingTimer = Timer.periodic(const Duration(seconds: 10), (_) {
+      _onReadingTick();
+    });
     _progressSub = widget.queueController.progressStream.listen((p) {
       if (p.activeBookId == widget.book.id) {
         _refreshCurrentChapter(silent: true);
@@ -320,9 +402,26 @@ class _ReaderScreenState extends State<ReaderScreen> {
     if (!_scrollController.hasClients) return;
     final pos = _scrollController.position;
     _currentScrollOffset = _scrollController.offset;
+    if (!_isRestoringScrollPosition &&
+        _appearance.pageMode == ReaderPageMode.scroll &&
+        !_loadingChapter) {
+      _captureScrollAnchor();
+      final delta = (_scrollController.offset - _lastPagingScrollOffset).abs();
+      if (delta > 0 && delta < pos.viewportDimension * 3) {
+        _scrollDistanceForPaging += delta;
+        if (pos.viewportDimension > 0 &&
+            _scrollDistanceForPaging >= pos.viewportDimension) {
+          _pendingReadingPages++;
+          _scrollDistanceForPaging -= pos.viewportDimension;
+        }
+      }
+    }
+    _lastPagingScrollOffset = _scrollController.offset;
     _scheduleSaveReadingProgress();
 
-    if (_appearance.pageMode == ReaderPageMode.scroll && !_loadingChapter) {
+    if (!_isRestoringScrollPosition &&
+        _appearance.pageMode == ReaderPageMode.scroll &&
+        !_loadingChapter) {
       if (pos.maxScrollExtent > 0 &&
           pos.pixels >= pos.maxScrollExtent - 260.0) {
         _appendNextChapterToScrollStream();
@@ -332,24 +431,256 @@ class _ReaderScreenState extends State<ReaderScreen> {
     }
   }
 
-  void _toggleFullscreenControls() {
-    if (_appearance.pageMode == ReaderPageMode.scroll &&
-        _scrollController.hasClients &&
-        _scrollController.position.maxScrollExtent > 0) {
-      final ratio = (_scrollController.offset /
-              _scrollController.position.maxScrollExtent)
-          .clamp(0.0, 1.0);
-      setState(() => _showControls = !_showControls);
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (_scrollController.hasClients) {
-          final target = ratio * _scrollController.position.maxScrollExtent;
-          _scrollController.jumpTo(
-            target.clamp(0.0, _scrollController.position.maxScrollExtent),
-          );
-        }
-      });
+  /// Определяет абзац, находящийся сейчас вверху экрана в режиме прокрутки,
+  /// и сохраняет его как якорь позиции чтения.
+  void _captureScrollAnchor() {
+    if (_appearance.pageMode != ReaderPageMode.scroll) return;
+    if (_loadingChapter || _isRestoringScrollPosition) return;
+    final viewportCtx = _scrollViewportKey.currentContext;
+    final viewportBox = viewportCtx?.findRenderObject() as RenderBox?;
+    if (viewportBox == null || !viewportBox.hasSize) return;
+    final viewportTop = viewportBox.localToGlobal(Offset.zero).dy;
+    final viewportBottom = viewportTop + viewportBox.size.height;
+
+    int? bestChapter;
+    int? bestOrder;
+    double bestFraction = 0.0;
+    double bestTop = double.infinity;
+
+    for (final entry in _scrollEntries) {
+      if (entry.isChapterHeader) continue;
+      final p = entry.paragraph!;
+      final key = _scrollEntryKeys['${entry.chapterIndex}:${p.orderIndex}'];
+      final box = key?.currentContext?.findRenderObject() as RenderBox?;
+      if (box == null || !box.hasSize) continue;
+      final top = box.localToGlobal(Offset.zero).dy;
+      final height = box.size.height;
+      final bottom = top + height;
+      if (bottom <= viewportTop + 2.0) continue;
+      if (top >= viewportBottom) continue;
+      if (top < bestTop) {
+        bestTop = top;
+        bestChapter = entry.chapterIndex;
+        bestOrder = p.orderIndex;
+        bestFraction = height > 0
+            ? ((viewportTop - top) / height).clamp(0.0, 1.0)
+            : 0.0;
+      }
+    }
+
+    if (bestChapter == null || bestOrder == null) return;
+    _anchorParagraphOrder = bestOrder;
+    _anchorParagraphFraction = bestFraction;
+    if (_currentChapterIndex != bestChapter) {
+      _currentChapterIndex = bestChapter;
+      if (mounted) setState(() {});
+    }
+  }
+
+  GlobalKey _scrollEntryKeyFor(_ScrollStreamEntry entry) {
+    final id = entry.isChapterHeader
+        ? '${entry.chapterIndex}:h'
+        : '${entry.chapterIndex}:${entry.paragraph!.orderIndex}';
+    return _scrollEntryKeys.putIfAbsent(id, () => GlobalKey());
+  }
+
+  double _measureTextHeight(String text, TextStyle style) {
+    final width = (MediaQuery.of(context).size.width -
+            _appearance.horizontalMargin * 2)
+        .clamp(120.0, 4000.0);
+    final tp = TextPainter(
+      text: TextSpan(text: text, style: style),
+      textDirection: TextDirection.ltr,
+      textScaler: MediaQuery.textScalerOf(context),
+    )..layout(maxWidth: width);
+    return tp.height;
+  }
+
+  double _estimateScrollEntryHeight(_ScrollStreamEntry entry) {
+    final fontFam = _appearance.flutterFontFamily;
+    if (entry.isChapterHeader) {
+      final isCurrent = entry.chapterIndex == _currentChapterIndex;
+      double h = (isCurrent ? 0.0 : 28.0) + 18.0;
+      if (!isCurrent) h += 16.0 + 16.0;
+      h += _measureTextHeight(
+        entry.chapterTitle,
+        TextStyle(
+          fontFamily: fontFam,
+          fontSize: _appearance.fontSize + 5,
+          fontWeight: FontWeight.bold,
+          height: 1.3,
+        ),
+      );
+      h += 4.0;
+      h += _measureTextHeight(
+        '~${entry.minutesEstimate} мин чтения в главе',
+        const TextStyle(fontSize: 12, height: 1.35),
+      );
+      return h;
+    }
+
+    final p = entry.paragraph!;
+    final translatedStyle = TextStyle(
+      fontFamily: fontFam,
+      fontSize: _appearance.fontSize,
+      height: _appearance.lineHeight,
+    );
+    final originalStyle = TextStyle(
+      fontFamily: fontFam,
+      fontSize: (_appearance.fontSize - 3.5).clamp(11.0, 24.0),
+      height: 1.38,
+      fontStyle: FontStyle.italic,
+    );
+    String fmt(String t) => _appearance.paragraphIndent
+        ? '\u00A0\u00A0\u00A0\u00A0${t.trim()}'
+        : t.trim();
+
+    double h = 12.0;
+    if (_appearance.isOriginalOnly) {
+      h += _measureTextHeight(fmt(p.sourceText), translatedStyle);
+    } else if (p.isTranslated) {
+      h += _measureTextHeight(fmt(p.translatedText!), translatedStyle);
+      if (_appearance.showOriginal) {
+        h += 5.0;
+        h += _measureTextHeight(fmt(p.sourceText), originalStyle);
+      }
     } else {
-      setState(() => _showControls = !_showControls);
+      final srcHeight = _measureTextHeight(
+        fmt(p.sourceText),
+        TextStyle(
+          fontFamily: fontFam,
+          fontSize: _appearance.fontSize - 1,
+          height: _appearance.lineHeight,
+        ),
+      );
+      h += srcHeight > 48.0 ? srcHeight : 48.0;
+    }
+    return h;
+  }
+
+  double _estimateScrollOffsetForEntry(int entryIndex) {
+    double offset = 18.0; // верхний padding ListView
+    for (int i = 0; i < entryIndex && i < _scrollEntries.length; i++) {
+      offset += _estimateScrollEntryHeight(_scrollEntries[i]);
+    }
+    return offset;
+  }
+
+  double? _measurementCorrection(double targetOffset) {
+    if (!_scrollController.hasClients) return null;
+    final viewportBox =
+        _scrollViewportKey.currentContext?.findRenderObject() as RenderBox?;
+    if (viewportBox == null || !viewportBox.hasSize) return null;
+    final viewTop = viewportBox.localToGlobal(Offset.zero).dy;
+    final currentOffset = _scrollController.offset;
+    for (int i = 0; i < _scrollEntries.length; i++) {
+      final entry = _scrollEntries[i];
+      if (entry.isChapterHeader) continue;
+      final key = _scrollEntryKeys[
+          '${entry.chapterIndex}:${entry.paragraph!.orderIndex}'];
+      final box = key?.currentContext?.findRenderObject() as RenderBox?;
+      if (box == null || !box.hasSize) continue;
+      final actualTop =
+          box.localToGlobal(Offset.zero).dy - viewTop + currentOffset;
+      final estimatedTop = _estimateScrollOffsetForEntry(i);
+      final error = actualTop - estimatedTop;
+      return targetOffset - error;
+    }
+    return null;
+  }
+
+  /// Переход к абзацу [orderIndex] главы [chapterIndex] в режиме прокрутки.
+  /// Сначала оценивает смещение, затем уточняет по фактически построенным
+  /// элементам — без новых зависимостей и с точностью до пикселя.
+  void _jumpToScrollParagraph(
+    int chapterIndex,
+    int orderIndex,
+    double fraction,
+  ) {
+    final entryIndex = _scrollEntries.indexWhere(
+      (e) =>
+          !e.isChapterHeader &&
+          e.chapterIndex == chapterIndex &&
+          e.paragraph!.orderIndex == orderIndex,
+    );
+    if (entryIndex < 0) {
+      _isRestoringScrollPosition = false;
+      return;
+    }
+    final key = _scrollEntryKeys['$chapterIndex:$orderIndex'];
+    int attempts = 0;
+
+    void tryJump() {
+      if (!mounted || !_scrollController.hasClients) {
+        _isRestoringScrollPosition = false;
+        return;
+      }
+      final pos = _scrollController.position;
+      final viewportBox =
+          _scrollViewportKey.currentContext?.findRenderObject() as RenderBox?;
+      final box = key?.currentContext?.findRenderObject() as RenderBox?;
+      if (box != null &&
+          box.hasSize &&
+          viewportBox != null &&
+          viewportBox.hasSize) {
+        final viewTop = viewportBox.localToGlobal(Offset.zero).dy;
+        final boxTop = box.localToGlobal(Offset.zero).dy;
+        final target = (pos.pixels +
+                (boxTop - viewTop) +
+                fraction.clamp(0.0, 1.0) * box.size.height)
+            .clamp(0.0, pos.maxScrollExtent);
+        _scrollController.jumpTo(target);
+        _currentScrollOffset = target;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          _isRestoringScrollPosition = false;
+          _captureScrollAnchor();
+        });
+        return;
+      }
+      if (attempts >= 4) {
+        _isRestoringScrollPosition = false;
+        return;
+      }
+      attempts++;
+      final estimate = _estimateScrollOffsetForEntry(entryIndex) -
+          fraction.clamp(0.0, 1.0) *
+              _estimateScrollEntryHeight(_scrollEntries[entryIndex]);
+      final corrected = _measurementCorrection(estimate) ?? estimate;
+      _scrollController.jumpTo(corrected.clamp(0.0, pos.maxScrollExtent));
+      WidgetsBinding.instance.addPostFrameCallback((_) => tryJump());
+    }
+
+    WidgetsBinding.instance.addPostFrameCallback((_) => tryJump());
+  }
+
+  void _toggleFullscreenControls() {
+    if (_appearance.pageMode == ReaderPageMode.scroll) {
+      _captureScrollAnchor();
+    }
+    setState(() => _showControls = !_showControls);
+  }
+
+  void _scrollByFraction(double fraction) {
+    if (!_scrollController.hasClients) return;
+    final pos = _scrollController.position;
+    final target = (pos.pixels + pos.viewportDimension * fraction)
+        .clamp(0.0, pos.maxScrollExtent);
+    _scrollController.animateTo(
+      target,
+      duration: const Duration(milliseconds: 180),
+      curve: Curves.easeOut,
+    );
+  }
+
+  void _handleScrollTapUp(Offset localPosition, Size size) {
+    final dx = localPosition.dx;
+    if (dx < size.width * 0.18) {
+      _scrollByFraction(-0.82);
+    } else if (dx > size.width * 0.82) {
+      _scrollByFraction(0.82);
+    } else {
+      _toggleFullscreenControls();
     }
   }
 
@@ -360,14 +691,22 @@ class _ReaderScreenState extends State<ReaderScreen> {
     });
   }
 
-  Future<void> _persistReadingProgressNow() async {
+  Future<void> _persistReadingProgressNow({bool captureAnchor = true}) async {
+    final isScroll = _appearance.pageMode == ReaderPageMode.scroll;
+    if (captureAnchor && isScroll) {
+      _captureScrollAnchor();
+    }
     final safePage =
         _currentPageInChapter < 0 ? 0 : _currentPageInChapter;
     await BookDatabase.instance.updateBookReadingProgress(
       bookId: widget.book.id,
       chapterIndex: _currentChapterIndex,
-      pageIndex: safePage,
+      pageIndex: isScroll ? 0 : safePage,
       scrollOffset: _currentScrollOffset,
+      paragraphOrder:
+          _anchorParagraphOrder >= 0 ? _anchorParagraphOrder : null,
+      paragraphFraction:
+          _anchorParagraphFraction.clamp(0.0, 1.0).toDouble(),
     );
   }
 
@@ -423,6 +762,12 @@ class _ReaderScreenState extends State<ReaderScreen> {
     final sysBrightness =
         await GlobalScreenOverlayController.instance.syncFromSystemBrightness();
     final savedAppearance = await ReaderAppearance.load();
+    final prefs = await SharedPreferences.getInstance();
+    _ttsSpeed = (prefs.getDouble('tts_speed') ?? 1.0).clamp(0.5, 2.0).toDouble();
+    _ttsVoiceLocale = prefs.getString('tts_voice_locale') ?? '';
+    _ttsVoiceName = prefs.getString('tts_voice_name') ?? '';
+    _ttsFollow = prefs.getBool('tts_follow') ?? true;
+    _ttsAutoNext = prefs.getBool('tts_auto_next') ?? true;
     final dictReady = await OfflineTranslatorService.instance.isPairDownloaded(
       targetLanguage: _settings.targetLanguage,
     );
@@ -445,11 +790,18 @@ class _ReaderScreenState extends State<ReaderScreen> {
     final startPage = freshBook?.lastPageIndex ?? widget.book.lastPageIndex;
     final startScroll =
         freshBook?.lastScrollOffset ?? widget.book.lastScrollOffset;
+    final startOrder = freshBook?.lastParagraphOrder ??
+        widget.book.lastParagraphOrder;
+    final startFraction = freshBook?.lastParagraphFraction ??
+        widget.book.lastParagraphFraction;
+    final legacy = startOrder < 0;
 
     await _loadChapter(
       startChapter,
-      startPage: startPage,
-      startScrollOffset: startScroll,
+      startPage: legacy ? startPage : 0,
+      startScrollOffset: legacy ? startScroll : null,
+      anchorOrder: legacy ? null : startOrder,
+      anchorFraction: legacy ? null : startFraction,
       saveProgress: false,
     );
   }
@@ -461,13 +813,150 @@ class _ReaderScreenState extends State<ReaderScreen> {
     }
   }
 
-  Future<void> _addQuickBookmark() async {
-    final chapterTitle = _chapters.isNotEmpty
-        ? _chapters[_currentChapterIndex].title
-        : 'Глава ${_currentChapterIndex + 1}';
+  List<ParagraphItem> _itemsForChapter(int chapterIndex) {
+    final loaded = _loadedScrollChapters[chapterIndex];
+    if (loaded != null) return loaded;
+    if (_paragraphsChapterIndex == chapterIndex) return _paragraphs;
+    return const [];
+  }
 
-    final preview = _paragraphs.isNotEmpty
-        ? (_paragraphs.first.translatedText ?? _paragraphs.first.sourceText)
+  String _chapterTitleAt(int chapterIndex) {
+    if (chapterIndex >= 0 && chapterIndex < _chapters.length) {
+      return _chapters[chapterIndex].title;
+    }
+    return 'Глава ${chapterIndex + 1}';
+  }
+
+  double get _overallProgress {
+    if (_chapters.isEmpty) return 0.0;
+    final items = _itemsForChapter(_currentChapterIndex);
+    double intra = 0.0;
+    if (items.isNotEmpty) {
+      final order = _anchorParagraphOrder < 0 ? 0 : _anchorParagraphOrder;
+      intra = ((order + _anchorParagraphFraction) / items.length)
+          .clamp(0.0, 1.0);
+    }
+    return ((_currentChapterIndex + intra) / _chapters.length)
+        .clamp(0.0, 1.0);
+  }
+
+  List<HighlightRange> _scrollHighlightRanges(
+    String formatted,
+    ReaderPalette palette,
+    int chapterIndex,
+    int paragraphOrder,
+  ) {
+    return HighlightMatcher.findRanges(
+      text: formatted,
+      bookmarks: _bookmarks
+          .where((b) => b.chapterIndex == chapterIndex)
+          .toList(),
+      paragraphOrder: paragraphOrder,
+      opacity: palette.brightness == Brightness.dark ? 0.32 : 0.48,
+    );
+  }
+
+  Widget _scrollPlainText({
+    required String rawText,
+    required ReaderPalette palette,
+    required int chapterIndex,
+    required int paragraphOrder,
+    required TextStyle style,
+    required bool isOriginalText,
+  }) {
+    final formatted = _appearance.paragraphIndent
+        ? '\u00A0\u00A0\u00A0\u00A0${rawText.trim()}'
+        : rawText.trim();
+    final savedRanges = _scrollHighlightRanges(
+      formatted,
+      palette,
+      chapterIndex,
+      paragraphOrder,
+    );
+    final ttsRange = _ttsRangeFor(
+      chapterIndex: chapterIndex,
+      paragraphOrder: paragraphOrder,
+      isOriginalText: isOriginalText,
+      formatted: formatted,
+      color: palette.accent.withOpacity(0.35),
+    );
+    final ranges = HighlightMatcher.mergeWithPriority(savedRanges, ttsRange);
+    if (ranges.isEmpty) {
+      return Text(
+        formatted,
+        textAlign: _appearance.textAlign,
+        style: style,
+      );
+    }
+    return Text.rich(
+      TextSpan(
+        style: style,
+        children: HighlightMatcher.buildSpans(formatted, ranges),
+      ),
+      textAlign: _appearance.textAlign,
+    );
+  }
+
+  ParagraphItem? _paragraphAtAnchor() {
+    final items = _itemsForChapter(_currentChapterIndex);
+    if (items.isEmpty) return null;
+    if (_anchorParagraphOrder >= 0) {
+      for (final p in items) {
+        if (p.orderIndex == _anchorParagraphOrder) return p;
+      }
+      if (_anchorParagraphOrder < items.length) {
+        return items[_anchorParagraphOrder];
+      }
+    }
+    return items.first;
+  }
+
+  String _normalizeForMatch(String s) {
+    return s.toLowerCase().replaceAll(RegExp(r'\s+'), ' ').trim();
+  }
+
+  /// Ищет загруженный абзац, содержащий выделенную цитату.
+  ({int chapterIndex, int paragraphOrder})? _locateQuote(String quote) {
+    final target = _normalizeForMatch(quote);
+    if (target.length < 2) return null;
+
+    final prefixes = <String>[
+      target,
+      if (target.length > 60) target.substring(0, 60),
+      if (target.length > 24) target.substring(0, 24),
+    ];
+
+    final chapterIndices = <int>{
+      ..._loadedScrollChapters.keys,
+      if (_paragraphsChapterIndex >= 0) _paragraphsChapterIndex,
+      _currentChapterIndex,
+    };
+
+    for (final prefix in prefixes) {
+      if (prefix.length < 2) continue;
+      for (final ch in chapterIndices) {
+        for (final p in _itemsForChapter(ch)) {
+          final candidates = [p.translatedText ?? '', p.sourceText];
+          for (final text in candidates) {
+            if (text.isEmpty) continue;
+            if (_normalizeForMatch(text).contains(prefix)) {
+              return (chapterIndex: ch, paragraphOrder: p.orderIndex);
+            }
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  Future<void> _addQuickBookmark() async {
+    if (_appearance.pageMode == ReaderPageMode.scroll) {
+      _captureScrollAnchor();
+    }
+    final chapterTitle = _chapterTitleAt(_currentChapterIndex);
+    final anchorParagraph = _paragraphAtAnchor();
+    final preview = anchorParagraph != null
+        ? (anchorParagraph.translatedText ?? anchorParagraph.sourceText)
         : chapterTitle;
 
     await BookDatabase.instance.addBookmark(
@@ -476,11 +965,13 @@ class _ReaderScreenState extends State<ReaderScreen> {
         chapterIndex: _currentChapterIndex,
         chapterTitle: chapterTitle,
         pageIndex: _currentPageInChapter < 0 ? 0 : _currentPageInChapter,
+        paragraphOrder: _anchorParagraphOrder >= 0
+            ? _anchorParagraphOrder
+            : (anchorParagraph?.orderIndex ?? 0),
         quoteText: preview.length > 110
             ? '${preview.substring(0, 110)}...'
             : preview,
-        noteText:
-            'Закладка (стр. ${(_currentPageInChapter < 0 ? 0 : _currentPageInChapter) + 1})',
+        noteText: '',
         colorHex: 0xFFD98A3C,
         createdAt: DateTime.now().millisecondsSinceEpoch,
       ),
@@ -490,7 +981,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
         duration: Duration(seconds: 2),
-        content: Text('Закладка сохранена!'),
+        content: Text('Закладка сохранена в заметках'),
       ),
     );
   }
@@ -503,29 +994,283 @@ class _ReaderScreenState extends State<ReaderScreen> {
     final clean = quoteText.trim();
     if (clean.isEmpty) return;
 
-    final chapterTitle = _chapters.isNotEmpty
-        ? _chapters[_currentChapterIndex].title
-        : 'Глава ${_currentChapterIndex + 1}';
+    final loc = _locateQuote(clean);
+    final chapterIndex = loc?.chapterIndex ?? _currentChapterIndex;
+    final paragraphOrder =
+        loc?.paragraphOrder ?? (_anchorParagraphOrder >= 0 ? _anchorParagraphOrder : 0);
+    final chapterTitle = _chapterTitleAt(chapterIndex);
+    final normalized = _normalizeForMatch(clean);
 
-    await BookDatabase.instance.addBookmark(
-      BookBookmark(
-        bookId: widget.book.id,
-        chapterIndex: _currentChapterIndex,
-        chapterTitle: chapterTitle,
-        pageIndex: pageIdx,
-        quoteText: clean,
-        noteText: 'Цитата',
-        colorHex: colorHex,
-        createdAt: DateTime.now().millisecondsSinceEpoch,
-      ),
-    );
+    final existing = _bookmarks
+        .where(
+          (b) =>
+              b.chapterIndex == chapterIndex &&
+              _normalizeForMatch(b.quoteText) == normalized,
+        )
+        .toList();
+
+    if (existing.isNotEmpty) {
+      await BookDatabase.instance.updateBookmark(
+        existing.first.copyWith(colorHex: colorHex),
+      );
+    } else {
+      await BookDatabase.instance.addBookmark(
+        BookBookmark(
+          bookId: widget.book.id,
+          chapterIndex: chapterIndex,
+          chapterTitle: chapterTitle,
+          pageIndex: pageIdx,
+          paragraphOrder: paragraphOrder,
+          quoteText: clean,
+          noteText: '',
+          colorHex: colorHex,
+          createdAt: DateTime.now().millisecondsSinceEpoch,
+        ),
+      );
+    }
     await _refreshBookmarks();
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
         duration: Duration(seconds: 2),
-        content: Text('Цитата выделена и сохранена в закладки!'),
+        content: Text('Выделено и сохранено в заметках'),
       ),
+    );
+  }
+
+  Future<void> _openNoteEditor({
+    BookBookmark? existing,
+    String? quote,
+    int? pageIndex,
+  }) async {
+    final palette = ReaderPalette.of(_appearance.colorTheme);
+    final initialQuote = (existing?.quoteText ?? quote ?? '').trim();
+    if (initialQuote.isEmpty) return;
+
+    final noteCtrl = TextEditingController(text: existing?.noteText ?? '');
+    int selectedColor = existing?.colorHex ?? _highlightPalette.first;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: palette.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setModalState) {
+            return Padding(
+              padding: EdgeInsets.fromLTRB(
+                20,
+                16,
+                20,
+                MediaQuery.of(ctx).viewInsets.bottom + 20,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(
+                        existing == null
+                            ? Icons.note_add_outlined
+                            : Icons.edit_note,
+                        color: palette.accent,
+                        size: 20,
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        existing == null ? 'Новая заметка' : 'Заметка',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.bold,
+                          color: palette.text,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Container(
+                    width: double.infinity,
+                    constraints: const BoxConstraints(maxHeight: 140),
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: palette.background,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: SingleChildScrollView(
+                      child: Text(
+                        initialQuote,
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontStyle: FontStyle.italic,
+                          color: palette.secondaryText,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  Text(
+                    'Цвет выделения',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: palette.secondaryText,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: _highlightPalette.map((hex) {
+                      final isSelected = hex == selectedColor;
+                      return Padding(
+                        padding: const EdgeInsets.only(right: 10),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(20),
+                          onTap: () =>
+                              setModalState(() => selectedColor = hex),
+                          child: Container(
+                            width: 34,
+                            height: 34,
+                            decoration: BoxDecoration(
+                              color: Color(hex),
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: isSelected
+                                    ? palette.text
+                                    : Colors.transparent,
+                                width: 2.5,
+                              ),
+                            ),
+                            child: isSelected
+                                ? const Icon(
+                                    Icons.check,
+                                    size: 18,
+                                    color: Colors.black87,
+                                  )
+                                : null,
+                          ),
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                  const SizedBox(height: 14),
+                  TextField(
+                    controller: noteCtrl,
+                    maxLines: 4,
+                    minLines: 2,
+                    autofocus: existing == null && quote != null,
+                    style: TextStyle(color: palette.text, fontSize: 15),
+                    decoration: InputDecoration(
+                      hintText: 'Текст заметки (необязательно)...',
+                      hintStyle: TextStyle(color: palette.secondaryText),
+                      filled: true,
+                      fillColor: palette.background,
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  Row(
+                    children: [
+                      if (existing != null) ...[
+                        OutlinedButton.icon(
+                          onPressed: () async {
+                            if (existing.id != null) {
+                              await BookDatabase.instance
+                                  .deleteBookmark(existing.id!);
+                              await _refreshBookmarks();
+                            }
+                            if (ctx.mounted) Navigator.of(ctx).pop();
+                          },
+                          icon: const Icon(
+                            Icons.delete_outline,
+                            size: 18,
+                            color: Colors.redAccent,
+                          ),
+                          label: const Text(
+                            'Удалить',
+                            style: TextStyle(color: Colors.redAccent),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                      ],
+                      Expanded(
+                        child: FilledButton.icon(
+                          onPressed: () async {
+                            final noteText = noteCtrl.text.trim();
+                            if (existing != null) {
+                              final loc = _locateQuote(initialQuote);
+                              await BookDatabase.instance.updateBookmark(
+                                existing.copyWith(
+                                  noteText: noteText,
+                                  colorHex: selectedColor,
+                                  paragraphOrder: existing.paragraphOrder >= 0
+                                      ? existing.paragraphOrder
+                                      : (loc?.paragraphOrder ?? -1),
+                                ),
+                              );
+                            } else {
+                              final loc = _locateQuote(initialQuote);
+                              final chapterIndex =
+                                  loc?.chapterIndex ?? _currentChapterIndex;
+                              final paragraphOrder = loc?.paragraphOrder ??
+                                  (_anchorParagraphOrder >= 0
+                                      ? _anchorParagraphOrder
+                                      : 0);
+                              await BookDatabase.instance.addBookmark(
+                                BookBookmark(
+                                  bookId: widget.book.id,
+                                  chapterIndex: chapterIndex,
+                                  chapterTitle: _chapterTitleAt(chapterIndex),
+                                  pageIndex: pageIndex ??
+                                      (_currentPageInChapter < 0
+                                          ? 0
+                                          : _currentPageInChapter),
+                                  paragraphOrder: paragraphOrder,
+                                  quoteText: initialQuote,
+                                  noteText: noteText,
+                                  colorHex: selectedColor,
+                                  createdAt: DateTime.now()
+                                      .millisecondsSinceEpoch,
+                                ),
+                              );
+                            }
+                            await _refreshBookmarks();
+                            if (ctx.mounted) Navigator.of(ctx).pop();
+                            if (mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  duration: Duration(seconds: 2),
+                                  content: Text('Сохранено в заметках'),
+                                ),
+                              );
+                            }
+                          },
+                          icon: const Icon(Icons.check, size: 18),
+                          label: const Text('Сохранить'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
+    noteCtrl.dispose();
+  }
+
+  void _jumpToBookmark(BookBookmark b) {
+    _loadChapter(
+      b.chapterIndex,
+      startPage: b.pageIndex,
+      anchorOrder: b.paragraphOrder >= 0 ? b.paragraphOrder : null,
+      anchorFraction: 0.0,
     );
   }
 
@@ -624,10 +1369,810 @@ class _ReaderScreenState extends State<ReaderScreen> {
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Озвучка (TTS)
+  // ---------------------------------------------------------------------------
+
+  void _showReaderSnack(String message) {
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) return;
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(
+        duration: const Duration(seconds: 2),
+        content: Text(message),
+      ),
+    );
+  }
+
+  String _defaultTtsLocale() {
+    if (_appearance.isOriginalOnly) {
+      final items = _itemsForChapter(_currentChapterIndex);
+      final sample = items.isNotEmpty
+          ? items.first.sourceText
+          : (_paragraphs.isNotEmpty ? _paragraphs.first.sourceText : '');
+      return RegExp(r'[а-яА-ЯёЁ]').hasMatch(sample) ? 'ru-RU' : 'en-US';
+    }
+    final lower = _settings.targetLanguage.toLowerCase();
+    const map = {
+      'russian': 'ru-RU',
+      'english': 'en-US',
+      'ukrain': 'uk-UA',
+      'german': 'de-DE',
+      'french': 'fr-FR',
+      'spanish': 'es-ES',
+      'italian': 'it-IT',
+      'portug': 'pt-PT',
+      'polish': 'pl-PL',
+      'czech': 'cs-CZ',
+      'dutch': 'nl-NL',
+      'turkish': 'tr-TR',
+      'japanese': 'ja-JP',
+      'korean': 'ko-KR',
+      'chinese': 'zh-CN',
+      'arabic': 'ar-SA',
+      'hindi': 'hi-IN',
+    };
+    for (final entry in map.entries) {
+      if (lower.contains(entry.key)) return entry.value;
+    }
+    return 'ru-RU';
+  }
+
+  Future<void> _applyTtsSettings() async {
+    final locale =
+        _ttsVoiceLocale.isNotEmpty ? _ttsVoiceLocale : _defaultTtsLocale();
+    await _ttsService.configure(
+      speedMultiplier: _ttsSpeed,
+      locale: locale,
+      voiceName: _ttsVoiceName,
+    );
+  }
+
+  Future<void> _saveTtsPrefs() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble('tts_speed', _ttsSpeed);
+    await prefs.setString('tts_voice_locale', _ttsVoiceLocale);
+    await prefs.setString('tts_voice_name', _ttsVoiceName);
+    await prefs.setBool('tts_follow', _ttsFollow);
+    await prefs.setBool('tts_auto_next', _ttsAutoNext);
+  }
+
+  Future<List<_TtsUnit>> _buildTtsUnits(int chapterIndex) async {
+    var items = _itemsForChapter(chapterIndex);
+    if (items.isEmpty) {
+      items = await BookDatabase.instance.getChapterParagraphs(
+        widget.book.id,
+        chapterIndex,
+      );
+    }
+    final units = <_TtsUnit>[];
+    for (final p in items) {
+      String raw;
+      bool isOriginal;
+      if (_appearance.isOriginalOnly || !p.isTranslated) {
+        raw = p.sourceText;
+        isOriginal = true;
+      } else {
+        raw = p.translatedText!;
+        isOriginal = false;
+      }
+      final trimmed = raw.trim();
+      if (trimmed.isEmpty) continue;
+      for (final range in splitSentences(trimmed)) {
+        final part = trimmed.substring(range.start, range.end).trim();
+        if (part.isEmpty) continue;
+        units.add(
+          _TtsUnit(
+            chapterIndex: chapterIndex,
+            paragraphOrder: p.orderIndex,
+            start: range.start,
+            end: range.end,
+            text: part,
+            spokenIsOriginal: isOriginal,
+          ),
+        );
+      }
+    }
+    return units;
+  }
+
+  Future<void> _startTtsFromCurrent() async {
+    if (_chapters.isEmpty) return;
+    if (_appearance.pageMode == ReaderPageMode.scroll) {
+      _captureScrollAnchor();
+    }
+    final chapter = _currentChapterIndex;
+    final startOrder =
+        _anchorParagraphOrder >= 0 ? _anchorParagraphOrder : 0;
+    try {
+      await _applyTtsSettings();
+    } catch (_) {}
+    final session = ++_ttsSession;
+    _ttsCurrentUnit = null;
+    if (!mounted) return;
+    setState(() => _ttsPlaying = true);
+    _runTtsLoop(session, chapter, startOrder);
+  }
+
+  Future<void> _resumeTts() async {
+    final unit = _ttsCurrentUnit;
+    if (unit == null) {
+      await _startTtsFromCurrent();
+      return;
+    }
+    try {
+      await _applyTtsSettings();
+    } catch (_) {}
+    final session = ++_ttsSession;
+    if (!mounted) return;
+    setState(() => _ttsPlaying = true);
+    _runTtsLoop(session, unit.chapterIndex, unit.paragraphOrder);
+  }
+
+  Future<void> _pauseTts() async {
+    _ttsSession++;
+    await _ttsService.stop();
+    if (!mounted) return;
+    setState(() => _ttsPlaying = false);
+  }
+
+  Future<void> _stopTts() async {
+    _ttsSession++;
+    await _ttsService.stop();
+    if (!mounted) return;
+    setState(() {
+      _ttsPlaying = false;
+      _ttsCurrentUnit = null;
+      _ttsActiveChapter = null;
+      _ttsActiveOrder = null;
+      _ttsActiveStart = null;
+      _ttsActiveEnd = null;
+      _ttsActiveIsOriginal = false;
+    });
+  }
+
+  Future<void> _finishTts(String? message) async {
+    if (!mounted) return;
+    setState(() {
+      _ttsPlaying = false;
+      _ttsCurrentUnit = null;
+      _ttsActiveChapter = null;
+      _ttsActiveOrder = null;
+      _ttsActiveStart = null;
+      _ttsActiveEnd = null;
+      _ttsActiveIsOriginal = false;
+    });
+    if (message != null) _showReaderSnack(message);
+  }
+
+  Future<void> _runTtsLoop(
+    int session,
+    int startChapter,
+    int startOrder,
+  ) async {
+    int chapter = startChapter;
+    int order = startOrder;
+    while (session == _ttsSession && mounted) {
+      if (chapter < 0 || chapter >= _chapters.length) {
+        if (session == _ttsSession) {
+          await _finishTts('Книга прочитана до конца');
+        }
+        return;
+      }
+      final units = await _buildTtsUnits(chapter);
+      if (session != _ttsSession || !mounted) return;
+      if (units.isEmpty) {
+        if (_ttsAutoNext && chapter + 1 < _chapters.length) {
+          chapter++;
+          order = 0;
+          continue;
+        }
+        await _finishTts('В этой главе нет текста для озвучки');
+        return;
+      }
+      final startIdx = units.indexWhere((u) => u.paragraphOrder >= order);
+      if (startIdx < 0) {
+        if (_ttsAutoNext && chapter + 1 < _chapters.length) {
+          chapter++;
+          order = 0;
+          continue;
+        }
+        await _finishTts('Глава закончилась');
+        return;
+      }
+      for (int i = startIdx; i < units.length; i++) {
+        if (session != _ttsSession || !mounted) return;
+        final unit = units[i];
+        _ttsCurrentUnit = unit;
+        await _onTtsUnitStarted(unit);
+        if (session != _ttsSession || !mounted) return;
+        final result = await _ttsService.speak(unit.text);
+        if (session != _ttsSession || !mounted) return;
+        if (result != 1) {
+          if (mounted) setState(() => _ttsPlaying = false);
+          return;
+        }
+      }
+      if (!_ttsAutoNext) {
+        await _finishTts('Глава окончена');
+        return;
+      }
+      chapter++;
+      order = 0;
+    }
+  }
+
+  Future<void> _onTtsUnitStarted(_TtsUnit unit) async {
+    if (!mounted) return;
+    setState(() {
+      _ttsActiveChapter = unit.chapterIndex;
+      _ttsActiveOrder = unit.paragraphOrder;
+      _ttsActiveIsOriginal = unit.spokenIsOriginal;
+      _ttsActiveStart = unit.start;
+      _ttsActiveEnd = unit.end;
+    });
+    if (!_ttsFollow) return;
+
+    if (_appearance.pageMode == ReaderPageMode.scroll) {
+      final loaded = _loadedScrollChapters.containsKey(unit.chapterIndex);
+      if (!loaded) {
+        await _loadChapter(
+          unit.chapterIndex,
+          anchorOrder: unit.paragraphOrder,
+          anchorFraction: 0.0,
+          saveProgress: false,
+        );
+        return;
+      }
+      _anchorParagraphOrder = unit.paragraphOrder;
+      _anchorParagraphFraction = 0.0;
+      if (_currentChapterIndex != unit.chapterIndex) {
+        _currentChapterIndex = unit.chapterIndex;
+        if (mounted) setState(() {});
+      }
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (_ttsActiveChapter == unit.chapterIndex &&
+            _ttsActiveOrder == unit.paragraphOrder) {
+          _ensureTtsParagraphVisible(unit.chapterIndex, unit.paragraphOrder);
+        }
+      });
+    } else {
+      if (unit.chapterIndex != _currentChapterIndex) {
+        await _loadChapter(
+          unit.chapterIndex,
+          anchorOrder: unit.paragraphOrder,
+          anchorFraction: 0.0,
+          saveProgress: false,
+        );
+      } else if (_anchorParagraphOrder != unit.paragraphOrder) {
+        setState(() {
+          _anchorParagraphOrder = unit.paragraphOrder;
+          _anchorParagraphFraction = 0.0;
+        });
+      }
+    }
+  }
+
+  void _ensureTtsParagraphVisible(int chapter, int order) {
+    if (_appearance.pageMode != ReaderPageMode.scroll) return;
+    if (!_scrollController.hasClients) return;
+    final key = _scrollEntryKeys['$chapter:$order'];
+    final viewportBox =
+        _scrollViewportKey.currentContext?.findRenderObject() as RenderBox?;
+    final box = key?.currentContext?.findRenderObject() as RenderBox?;
+    if (viewportBox == null || !viewportBox.hasSize) return;
+    if (box == null || !box.hasSize) {
+      _jumpToScrollParagraph(chapter, order, 0.0);
+      return;
+    }
+    final viewTop = viewportBox.localToGlobal(Offset.zero).dy;
+    final viewBottom = viewTop + viewportBox.size.height;
+    final top = box.localToGlobal(Offset.zero).dy;
+    final bottom = top + box.size.height;
+    if (top >= viewTop + 8 && bottom <= viewBottom - 96) return;
+    final pos = _scrollController.position;
+    final target = (pos.pixels + (top - viewTop) - 28)
+        .clamp(0.0, pos.maxScrollExtent);
+    _scrollController.animateTo(
+      target,
+      duration: const Duration(milliseconds: 320),
+      curve: Curves.easeInOut,
+    );
+  }
+
+  HighlightRange? _ttsRangeFor({
+    required int chapterIndex,
+    required int paragraphOrder,
+    required bool isOriginalText,
+    required String formatted,
+    required Color color,
+  }) {
+    if (_ttsActiveChapter != chapterIndex ||
+        _ttsActiveOrder != paragraphOrder ||
+        _ttsActiveIsOriginal != isOriginalText) {
+      return null;
+    }
+    final start = _ttsActiveStart;
+    final end = _ttsActiveEnd;
+    if (start == null || end == null) return null;
+    final prefix = _appearance.paragraphIndent ? 4 : 0;
+    final s = (prefix + start).clamp(0, formatted.length).toInt();
+    final e = (prefix + end).clamp(0, formatted.length).toInt();
+    if (e <= s) return null;
+    return HighlightRange(start: s, end: e, color: color);
+  }
+
+  Widget _buildTtsBar(ReaderPalette palette) {
+    final unit = _ttsCurrentUnit;
+    final title = unit != null ? _chapterTitleAt(unit.chapterIndex) : 'Озвучка';
+    final preview = unit?.text ?? '';
+    final bottomOffset =
+        (_appearance.pageMode == ReaderPageMode.scroll && !_loadingChapter)
+            ? 46.0
+            : 12.0;
+    return Positioned(
+      left: 10,
+      right: 10,
+      bottom: bottomOffset,
+      child: Material(
+        color: palette.surface.withOpacity(0.96),
+        elevation: 6,
+        borderRadius: BorderRadius.circular(16),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+          child: Row(
+            children: [
+              IconButton(
+                tooltip: _ttsPlaying ? 'Пауза' : 'Продолжить',
+                icon: Icon(
+                  _ttsPlaying
+                      ? Icons.pause_circle_filled
+                      : Icons.play_circle_fill,
+                  color: palette.accent,
+                  size: 32,
+                ),
+                onPressed: () {
+                  if (_ttsPlaying) {
+                    _pauseTts();
+                  } else {
+                    _resumeTts();
+                  }
+                },
+              ),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: palette.secondaryText,
+                      ),
+                    ),
+                    Text(
+                      preview.isEmpty
+                          ? (_ttsPlaying ? 'Озвучиваем...' : 'Нажмите ▶, чтобы продолжить')
+                          : preview,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: palette.text,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                tooltip: 'Настройки озвучки',
+                icon: Icon(Icons.tune, size: 20, color: palette.text),
+                onPressed: _openTtsSheet,
+              ),
+              IconButton(
+                tooltip: 'Остановить',
+                icon: Icon(
+                  Icons.stop_circle_outlined,
+                  size: 22,
+                  color: palette.text,
+                ),
+                onPressed: _stopTts,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openTtsVoicePicker() async {
+    final palette = ReaderPalette.of(_appearance.colorTheme);
+    if (_ttsVoices.isEmpty && !_ttsVoicesLoading) {
+      setState(() => _ttsVoicesLoading = true);
+      final voices = await _ttsService.getVoices();
+      if (!mounted) return;
+      setState(() {
+        _ttsVoices = voices;
+        _ttsVoicesLoading = false;
+      });
+    }
+    if (!mounted) return;
+    final searchCtrl = TextEditingController();
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: palette.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setModalState) {
+            final q = searchCtrl.text.trim().toLowerCase();
+            final filtered = q.isEmpty
+                ? _ttsVoices
+                : _ttsVoices
+                    .where((v) =>
+                        v.displayName.toLowerCase().contains(q))
+                    .toList();
+            final defaultLocale =
+                _ttsVoiceLocale.isNotEmpty ? _ttsVoiceLocale : _defaultTtsLocale();
+            return SizedBox(
+              height: MediaQuery.of(ctx).size.height * 0.72,
+              child: Column(
+                children: [
+                  const SizedBox(height: 10),
+                  Container(
+                    width: 38,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: palette.secondaryText.withOpacity(0.4),
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+                    child: TextField(
+                      controller: searchCtrl,
+                      onChanged: (_) => setModalState(() {}),
+                      style: TextStyle(color: palette.text),
+                      decoration: InputDecoration(
+                        hintText: 'Поиск голоса или языка (например, ru)',
+                        hintStyle: TextStyle(color: palette.secondaryText),
+                        prefixIcon: Icon(Icons.search, color: palette.accent),
+                        isDense: true,
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (_ttsVoicesLoading)
+                    LinearProgressIndicator(color: palette.accent),
+                  Expanded(
+                    child: ListView(
+                      children: [
+                        ListTile(
+                          dense: true,
+                          leading: Icon(Icons.auto_awesome,
+                              color: palette.accent, size: 20),
+                          title: Text(
+                            'Автоматически ($defaultLocale)',
+                            style: TextStyle(color: palette.text),
+                          ),
+                          subtitle: Text(
+                            'Системный голос для языка книги',
+                            style: TextStyle(
+                              color: palette.secondaryText,
+                              fontSize: 11.5,
+                            ),
+                          ),
+                          trailing: _ttsVoiceName.isEmpty
+                              ? Icon(Icons.check, color: palette.accent)
+                              : null,
+                          onTap: () async {
+                            Navigator.of(ctx).pop();
+                            setState(() {
+                              _ttsVoiceName = '';
+                              _ttsVoiceLocale = '';
+                            });
+                            await _saveTtsPrefs();
+                            await _applyTtsSettings();
+                          },
+                        ),
+                        if (!_ttsVoicesLoading && filtered.isEmpty)
+                          Padding(
+                            padding: const EdgeInsets.all(24),
+                            child: Text(
+                              _ttsVoices.isEmpty
+                                  ? 'Системные голоса не найдены. Проверьте, что в настройках Android установлен движок синтеза речи (Настройки → Специальные возможности → Синтез речи).'
+                                  : 'Ничего не найдено',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                color: palette.secondaryText,
+                                fontSize: 13,
+                              ),
+                            ),
+                          ),
+                        ...filtered.map((v) {
+                          final selected = v.name == _ttsVoiceName &&
+                              v.locale == _ttsVoiceLocale;
+                          return ListTile(
+                            dense: true,
+                            title: Text(
+                              v.name,
+                              style: TextStyle(
+                                color: selected
+                                    ? palette.accent
+                                    : palette.text,
+                                fontWeight: selected
+                                    ? FontWeight.w700
+                                    : FontWeight.normal,
+                                fontSize: 13.5,
+                              ),
+                            ),
+                            subtitle: Text(
+                              v.locale,
+                              style: TextStyle(
+                                color: palette.secondaryText,
+                                fontSize: 11.5,
+                              ),
+                            ),
+                            trailing: selected
+                                ? Icon(Icons.check, color: palette.accent)
+                                : null,
+                            onTap: () async {
+                              Navigator.of(ctx).pop();
+                              setState(() {
+                                _ttsVoiceName = v.name;
+                                _ttsVoiceLocale = v.locale;
+                              });
+                              await _saveTtsPrefs();
+                              await _applyTtsSettings();
+                              _showReaderSnack('Голос: ${v.displayName}');
+                            },
+                          );
+                        }),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
+    searchCtrl.dispose();
+  }
+
+  Future<void> _openTtsSheet() async {
+    final palette = ReaderPalette.of(_appearance.colorTheme);
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: palette.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setModalState) {
+            final effectiveLocale = _ttsVoiceLocale.isNotEmpty
+                ? _ttsVoiceLocale
+                : _defaultTtsLocale();
+            final voiceLabel = _ttsVoiceName.isEmpty
+                ? 'Автоматически ($effectiveLocale)'
+                : '${_ttsVoiceLocale.isNotEmpty ? '$_ttsVoiceLocale • ' : ''}$_ttsVoiceName';
+            return SafeArea(
+              top: false,
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(18, 14, 18, 20),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Center(
+                      child: Container(
+                        width: 38,
+                        height: 4,
+                        decoration: BoxDecoration(
+                          color: palette.secondaryText.withOpacity(0.4),
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        Icon(Icons.record_voice_over,
+                            color: palette.accent, size: 20),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'Озвучка книги',
+                            style: TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.bold,
+                              color: palette.text,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Читает текст текущей главы по предложениям: подсвечивает озвучиваемое, при включённом следовании прокручивает/перелистывает за голосом.',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: palette.secondaryText,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      leading: Icon(Icons.voice_over_off_outlined,
+                          color: palette.accent, size: 20),
+                      title: Text(
+                        'Голос',
+                        style: TextStyle(color: palette.text, fontSize: 14),
+                      ),
+                      subtitle: Text(
+                        voiceLabel,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: palette.secondaryText,
+                          fontSize: 12,
+                        ),
+                      ),
+                      trailing: Icon(Icons.chevron_right,
+                          color: palette.secondaryText),
+                      onTap: () async {
+                        await _openTtsVoicePicker();
+                        setModalState(() {});
+                      },
+                    ),
+                    Row(
+                      children: [
+                        Text(
+                          'Скорость чтения',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: palette.secondaryText,
+                          ),
+                        ),
+                        const Spacer(),
+                        Text(
+                          '${_ttsSpeed.toStringAsFixed(1)}x',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.bold,
+                            color: palette.accent,
+                          ),
+                        ),
+                      ],
+                    ),
+                    Slider(
+                      min: 0.5,
+                      max: 2.0,
+                      divisions: 15,
+                      activeColor: palette.accent,
+                      value: _ttsSpeed.clamp(0.5, 2.0).toDouble(),
+                      onChanged: (v) {
+                        setState(() => _ttsSpeed = v);
+                        setModalState(() {});
+                        _applyTtsSettings();
+                      },
+                      onChangeEnd: (_) => _saveTtsPrefs(),
+                    ),
+                    SwitchListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      activeColor: palette.accent,
+                      title: Text(
+                        'Следовать за озвучкой (прокрутка/страницы)',
+                        style: TextStyle(fontSize: 13, color: palette.text),
+                      ),
+                      value: _ttsFollow,
+                      onChanged: (v) {
+                        setState(() => _ttsFollow = v);
+                        setModalState(() {});
+                        _saveTtsPrefs();
+                      },
+                    ),
+                    SwitchListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      activeColor: palette.accent,
+                      title: Text(
+                        'Авто-переход к следующей главе',
+                        style: TextStyle(fontSize: 13, color: palette.text),
+                      ),
+                      value: _ttsAutoNext,
+                      onChanged: (v) {
+                        setState(() => _ttsAutoNext = v);
+                        setModalState(() {});
+                        _saveTtsPrefs();
+                      },
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: FilledButton.icon(
+                            onPressed: _ttsPlaying
+                                ? null
+                                : () {
+                                    Navigator.of(ctx).pop();
+                                    if (_ttsCurrentUnit != null) {
+                                      _resumeTts();
+                                    } else {
+                                      _startTtsFromCurrent();
+                                    }
+                                  },
+                            icon: const Icon(Icons.play_arrow, size: 18),
+                            label: Text(
+                              _ttsPlaying
+                                  ? 'Идёт озвучка'
+                                  : (_ttsCurrentUnit != null
+                                      ? 'Продолжить'
+                                      : 'Начать озвучку'),
+                            ),
+                          ),
+                        ),
+                        if (_ttsPlaying || _ttsCurrentUnit != null) ...[
+                          const SizedBox(width: 8),
+                          OutlinedButton.icon(
+                            onPressed: () {
+                              Navigator.of(ctx).pop();
+                              _stopTts();
+                            },
+                            icon: Icon(
+                              Icons.stop_circle_outlined,
+                              size: 18,
+                              color: palette.text,
+                            ),
+                            label: Text(
+                              'Стоп',
+                              style: TextStyle(color: palette.text),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
   void _updateAppearance(ReaderAppearance next) {
+    final prevMode = _appearance.pageMode;
+    final modeChanged = next.pageMode != prevMode;
     final volumeChanged =
         next.volumeButtonsTurnPages != _appearance.volumeButtonsTurnPages;
     final displayChanged = next.textDisplay != _appearance.textDisplay;
+    if (modeChanged && prevMode == ReaderPageMode.scroll) {
+      // Запоминаем точный абзац, который читатель видит вверху экрана.
+      _captureScrollAnchor();
+    }
+    final anchorChapter = _currentChapterIndex;
+    final anchorOrder = _anchorParagraphOrder;
+    final anchorFraction = _anchorParagraphFraction;
     GlobalScreenOverlayController.instance.blueLightFilter.value =
         next.blueLightFilter;
     setState(() => _appearance = next);
@@ -637,6 +2182,15 @@ class _ReaderScreenState extends State<ReaderScreen> {
     next.save();
     if (volumeChanged) {
       _syncVolumeKeyInterception();
+    }
+    if (modeChanged) {
+      // Перезагружаем главу в новом режиме с привязкой к тому же абзацу —
+      // перескока назад/вперёд при смене «прокрутка ↔ листание» нет.
+      _loadChapter(
+        anchorChapter,
+        anchorOrder: anchorOrder >= 0 ? anchorOrder : null,
+        anchorFraction: anchorOrder >= 0 ? anchorFraction : null,
+      );
     }
   }
 
@@ -670,16 +2224,26 @@ class _ReaderScreenState extends State<ReaderScreen> {
 
   Future<void> _loadChapter(
     int index, {
-    int startPage = 0,
-    double startScrollOffset = 0.0,
+    int? startPage,
+    double? startScrollOffset,
+    int? anchorOrder,
+    double? anchorFraction,
     bool saveProgress = true,
   }) async {
     if (_chapters.isEmpty) return;
     final safeIdx = index.clamp(0, _chapters.length - 1);
+    final isScroll = _appearance.pageMode == ReaderPageMode.scroll;
+    final targetOrder = anchorOrder ?? -1;
+    final targetFraction = anchorOrder != null
+        ? (anchorFraction ?? 0.0).clamp(0.0, 1.0).toDouble()
+        : 0.0;
+    if (isScroll) _isRestoringScrollPosition = true;
     setState(() {
       _currentChapterIndex = safeIdx;
-      _currentPageInChapter = startPage;
-      _currentScrollOffset = startScrollOffset;
+      _currentPageInChapter = startPage ?? 0;
+      _currentScrollOffset = startScrollOffset ?? 0.0;
+      _anchorParagraphOrder = targetOrder;
+      _anchorParagraphFraction = targetFraction;
       _loadingChapter = true;
       _scrollHighlightChapter = null;
       _scrollHighlightOrder = null;
@@ -699,24 +2263,45 @@ class _ReaderScreenState extends State<ReaderScreen> {
 
     setState(() {
       _paragraphs = items;
+      _paragraphsChapterIndex = safeIdx;
       _loadingChapter = false;
     });
 
-    if (_appearance.pageMode == ReaderPageMode.scroll) {
+    if (isScroll) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (_scrollController.hasClients) {
+        if (!mounted) return;
+        if (!_scrollController.hasClients) {
+          _isRestoringScrollPosition = false;
+          return;
+        }
+        if (anchorOrder != null) {
+          _jumpToScrollParagraph(safeIdx, targetOrder, targetFraction);
+        } else if (startScrollOffset != null) {
           final maxScroll = _scrollController.position.maxScrollExtent;
           final targetOffset = startScrollOffset >= 900000.0
               ? maxScroll
               : startScrollOffset.clamp(0.0, maxScroll);
           _scrollController.jumpTo(targetOffset);
           _currentScrollOffset = targetOffset;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            _isRestoringScrollPosition = false;
+            _captureScrollAnchor();
+          });
+        } else {
+          _scrollController.jumpTo(0);
+          _currentScrollOffset = 0.0;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            _isRestoringScrollPosition = false;
+            _captureScrollAnchor();
+          });
         }
       });
     }
 
     if (saveProgress) {
-      await _persistReadingProgressNow();
+      await _persistReadingProgressNow(captureAnchor: !isScroll);
     }
   }
 
@@ -732,6 +2317,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
     _rebuildScrollEntries();
     setState(() {
       _paragraphs = items;
+      _paragraphsChapterIndex = _currentChapterIndex;
       _loadingChapter = false;
     });
   }
@@ -1078,7 +2664,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
                       indicatorColor: palette.accent,
                       tabs: [
                         Tab(text: 'Оглавление (${_chapters.length})'),
-                        Tab(text: 'Закладки и цитаты (${_bookmarks.length})'),
+                        Tab(text: 'Заметки (${_bookmarks.length})'),
                       ],
                     ),
                     Expanded(
@@ -1135,10 +2721,14 @@ class _ReaderScreenState extends State<ReaderScreen> {
                           ),
                           _bookmarks.isEmpty
                               ? Center(
-                                  child: Text(
-                                    'Пока нет закладок и выделенных цитат',
-                                    style: TextStyle(
-                                      color: palette.secondaryText,
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(24),
+                                    child: Text(
+                                      'Пока нет заметок и выделений.\nВыделите текст при чтении и нажмите «Выделить» или «Заметка»',
+                                      textAlign: TextAlign.center,
+                                      style: TextStyle(
+                                        color: palette.secondaryText,
+                                      ),
                                     ),
                                   ),
                                 )
@@ -1146,9 +2736,13 @@ class _ReaderScreenState extends State<ReaderScreen> {
                                   itemCount: _bookmarks.length,
                                   itemBuilder: (context, index) {
                                     final b = _bookmarks[index];
+                                    final note = b.noteText.trim();
+                                    final isPlainBookmark = b.quoteText.length <= 4;
                                     return ListTile(
                                       leading: Icon(
-                                        Icons.bookmark,
+                                        isPlainBookmark
+                                            ? Icons.bookmark
+                                            : Icons.format_quote,
                                         color: Color(b.colorHex),
                                       ),
                                       title: Text(
@@ -1160,34 +2754,72 @@ class _ReaderScreenState extends State<ReaderScreen> {
                                           color: palette.text,
                                         ),
                                       ),
-                                      subtitle: Text(
-                                        '${b.chapterTitle} • стр. ${b.pageIndex + 1}',
-                                        style: TextStyle(
-                                          fontSize: 11,
-                                          color: palette.secondaryText,
-                                        ),
+                                      subtitle: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          if (note.isNotEmpty)
+                                            Padding(
+                                              padding: const EdgeInsets.only(
+                                                top: 4,
+                                              ),
+                                              child: Text(
+                                                note,
+                                                style: TextStyle(
+                                                  fontSize: 12.5,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: palette.accent,
+                                                ),
+                                              ),
+                                            ),
+                                          const SizedBox(height: 2),
+                                          Text(
+                                            b.chapterTitle,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize: 11,
+                                              color: palette.secondaryText,
+                                            ),
+                                          ),
+                                        ],
                                       ),
-                                      trailing: IconButton(
-                                        icon: const Icon(
-                                          Icons.delete_outline,
-                                          size: 18,
-                                          color: Colors.redAccent,
-                                        ),
-                                        onPressed: () async {
-                                          if (b.id != null) {
-                                            await BookDatabase.instance
-                                                .deleteBookmark(b.id!);
-                                            await _refreshBookmarks();
-                                            setModalState(() {});
-                                          }
-                                        },
+                                      trailing: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          IconButton(
+                                            tooltip: 'Изменить заметку',
+                                            icon: Icon(
+                                              Icons.edit_outlined,
+                                              size: 18,
+                                              color: palette.accent,
+                                            ),
+                                            onPressed: () {
+                                              Navigator.of(ctx).pop();
+                                              _openNoteEditor(existing: b);
+                                            },
+                                          ),
+                                          IconButton(
+                                            tooltip: 'Удалить',
+                                            icon: const Icon(
+                                              Icons.delete_outline,
+                                              size: 18,
+                                              color: Colors.redAccent,
+                                            ),
+                                            onPressed: () async {
+                                              if (b.id != null) {
+                                                await BookDatabase.instance
+                                                    .deleteBookmark(b.id!);
+                                                await _refreshBookmarks();
+                                                setModalState(() {});
+                                              }
+                                            },
+                                          ),
+                                        ],
                                       ),
                                       onTap: () {
                                         Navigator.of(ctx).pop();
-                                        _loadChapter(
-                                          b.chapterIndex,
-                                          startPage: b.pageIndex,
-                                        );
+                                        _jumpToBookmark(b);
                                       },
                                     );
                                   },
@@ -1303,10 +2935,10 @@ class _ReaderScreenState extends State<ReaderScreen> {
                                   ),
                                   onTap: () {
                                     Navigator.of(ctx).pop();
-                                    final estPage = (h.orderIndex ~/ 4);
                                     _loadChapter(
                                       h.chapterIndex,
-                                      startPage: estPage,
+                                      anchorOrder: h.orderIndex,
+                                      anchorFraction: 0.0,
                                     );
                                   },
                                 );
@@ -1355,7 +2987,9 @@ class _ReaderScreenState extends State<ReaderScreen> {
           builder: (ctx, setModalState) {
             final palette = ReaderPalette.of(_appearance.colorTheme);
             final isOffline =
-                _settings.engineMode == TranslationEngineMode.offlineLocal;
+                _settings.engineMode == TranslationEngineMode.offlineLocal ||
+                    _settings.engineMode ==
+                        TranslationEngineMode.offlineNeural;
 
             void apply(ReaderAppearance next) {
               _updateAppearance(next);
@@ -2031,6 +3665,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
     required bool isOriginalText,
     required double relPos,
   }) async {
+    _scrollTapHandled = true;
     final cleanWord = _normalizeWord(rawWord);
     if (cleanWord.isEmpty || !paragraph.isTranslated) return;
 
@@ -2115,6 +3750,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
     required TextStyle baseStyle,
     required bool isOriginalText,
   }) {
+    // TTS-подсветка берётся из состояния читалки.
     final formatted = _appearance.paragraphIndent
         ? '\u00A0\u00A0\u00A0\u00A0${text.trim()}'
         : text.trim();
@@ -2129,17 +3765,53 @@ class _ReaderScreenState extends State<ReaderScreen> {
         ? const Color(0xFFD98A3C).withOpacity(0.38)
         : const Color(0xFFFFD54F).withOpacity(0.78);
 
+    final savedRanges = HighlightMatcher.findRanges(
+      text: formatted,
+      bookmarks: _bookmarks
+          .where((b) => b.chapterIndex == chapterIndex)
+          .toList(),
+      paragraphOrder: paragraph.orderIndex,
+      opacity: palette.brightness == Brightness.dark ? 0.32 : 0.48,
+    );
+    final ttsRange = _ttsRangeFor(
+      chapterIndex: chapterIndex,
+      paragraphOrder: paragraph.orderIndex,
+      isOriginalText: isOriginalText,
+      formatted: formatted,
+      color: palette.accent.withOpacity(0.35),
+    );
+
     final tokens = _tokenize(formatted);
     final spans = <InlineSpan>[];
+    int charPos = 0;
 
     for (int i = 0; i < tokens.length; i++) {
       final token = tokens[i];
+      final tokenStart = charPos;
+      final tokenEnd = charPos + token.length;
+      charPos = tokenEnd;
       final norm = _normalizeWord(token);
       final isWord = norm.isNotEmpty;
       final isHighlighted = isWord && activeToken != null && i == activeToken;
+      final ttsColor = ttsRange != null &&
+              tokenStart < ttsRange.end &&
+              tokenEnd > ttsRange.start
+          ? ttsRange.color
+          : null;
+      final savedColor = ttsColor ??
+          (savedRanges.isEmpty
+              ? null
+              : HighlightMatcher.colorAt(savedRanges, tokenStart, tokenEnd));
 
       if (!isWord) {
-        spans.add(TextSpan(text: token));
+        spans.add(
+          TextSpan(
+            text: token,
+            style: savedColor != null
+                ? baseStyle.copyWith(backgroundColor: savedColor)
+                : null,
+          ),
+        );
       } else {
         final relPos = tokens.isEmpty ? 0.5 : i / tokens.length;
         spans.add(
@@ -2150,7 +3822,9 @@ class _ReaderScreenState extends State<ReaderScreen> {
                     backgroundColor: markerColor,
                     fontWeight: FontWeight.w600,
                   )
-                : null,
+                : savedColor != null
+                    ? baseStyle.copyWith(backgroundColor: savedColor)
+                    : null,
             recognizer: TapGestureRecognizer()
               ..onTap = () => _onScrollWordTap(
                     chapterIndex: chapterIndex,
@@ -2172,7 +3846,70 @@ class _ReaderScreenState extends State<ReaderScreen> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _isReadingSessionActive = true;
+      _lastReadingTick = DateTime.now();
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.detached) {
+      if (state != AppLifecycleState.inactive) {
+        _onReadingTick(flushNow: true);
+        _isReadingSessionActive = false;
+      }
+      _saveProgressDebounce?.cancel();
+      _persistReadingProgressNow();
+      BookDatabase.instance.createAutoBackup(force: true);
+    }
+  }
+
+  void _onReadingTick({bool flushNow = false}) {
+    final now = DateTime.now();
+    if (_isReadingSessionActive) {
+      var elapsed = now.difference(_lastReadingTick).inSeconds;
+      if (elapsed < 0) elapsed = 0;
+      if (elapsed > 30) elapsed = 30;
+      _pendingReadingSeconds += elapsed;
+    }
+    _lastReadingTick = now;
+    if (flushNow || _pendingReadingSeconds >= 30 || _pendingReadingPages >= 5) {
+      _flushReadingActivity();
+    }
+  }
+
+  void _flushReadingActivity() {
+    final seconds = _pendingReadingSeconds;
+    final pages = _pendingReadingPages;
+    if (seconds <= 0 && pages <= 0) return;
+    _pendingReadingSeconds = 0;
+    _pendingReadingPages = 0;
+    BookDatabase.instance.addReadingActivity(
+      bookId: widget.book.id,
+      seconds: seconds,
+      pages: pages,
+    );
+  }
+
+  void _countReadingPageTurn(int page) {
+    final chapter = _currentChapterIndex;
+    if (_lastCountedChapter != chapter) {
+      _lastCountedChapter = chapter;
+      _lastCountedPage = page;
+      return;
+    }
+    if (_lastCountedPage != page) {
+      _lastCountedPage = page;
+      _pendingReadingPages++;
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _ttsSession++;
+    _ttsService.dispose();
+    _readingTimer?.cancel();
+    _onReadingTick(flushNow: true);
     _autoScrollTimer?.cancel();
     try {
       _volumeKeyChannel.invokeMethod<void>('setIntercept', {'enabled': false});
@@ -2194,7 +3931,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
         ? _chapters[_currentChapterIndex].title
         : 'Глава 1';
     final isOfflineEngine =
-        _settings.engineMode == TranslationEngineMode.offlineLocal;
+        _settings.engineMode == TranslationEngineMode.offlineLocal ||
+            _settings.engineMode == TranslationEngineMode.offlineNeural;
     final chapterBookmarks = _bookmarks
         .where((b) => b.chapterIndex == _currentChapterIndex)
         .toList();
@@ -2276,12 +4014,18 @@ class _ReaderScreenState extends State<ReaderScreen> {
               ),
               IconButton(
                 icon: Icon(
-                  _showControls ? Icons.fullscreen : Icons.fullscreen_exit,
-                  color: palette.text,
+                  Icons.record_voice_over,
+                  color: _ttsPlaying ? palette.accent : palette.text,
                   size: 21,
                 ),
-                tooltip: _showControls ? 'Скрыть панель' : 'Показать панель',
-                onPressed: _toggleFullscreenControls,
+                tooltip: _ttsPlaying ? 'Пауза озвучки' : 'Озвучка книги (TTS)',
+                onPressed: () {
+                  if (_ttsPlaying) {
+                    _pauseTts();
+                  } else {
+                    _openTtsSheet();
+                  }
+                },
               ),
               IconButton(
                 icon: Icon(Icons.text_fields, color: palette.text, size: 21),
@@ -2638,10 +4382,34 @@ class _ReaderScreenState extends State<ReaderScreen> {
                                 appearance: _appearance,
                                 palette: palette,
                                 initialPage: _currentPageInChapter,
+                                initialAnchorParagraphOrder:
+                                    _anchorParagraphOrder >= 0
+                                        ? _anchorParagraphOrder
+                                        : null,
+                                initialAnchorParagraphFraction:
+                                    _anchorParagraphFraction,
+                                bookProgressPercent: _overallProgress,
                                 onPageChanged: (page) {
                                   _currentPageInChapter = page;
+                                  _countReadingPageTurn(page);
                                   _scheduleSaveReadingProgress();
                                 },
+                                onAnchorParagraphChanged: (order) {
+                                  _anchorParagraphOrder = order;
+                                  _anchorParagraphFraction = 0.0;
+                                },
+                                ttsParagraphOrder:
+                                    _ttsActiveChapter == _currentChapterIndex
+                                        ? _ttsActiveOrder
+                                        : null,
+                                ttsIsOriginal: _ttsActiveIsOriginal,
+                                ttsStart:
+                                    _ttsActiveChapter == _currentChapterIndex
+                                        ? _ttsActiveStart
+                                        : null,
+                                ttsEnd: _ttsActiveChapter == _currentChapterIndex
+                                    ? _ttsActiveEnd
+                                    : null,
                                 onCenterTap: _toggleFullscreenControls,
                                 onNextChapter: () {
                                   if (_currentChapterIndex <
@@ -2665,12 +4433,72 @@ class _ReaderScreenState extends State<ReaderScreen> {
                                 onSaveSelectionToDictionary:
                                     _saveToDictionaryDirectly,
                                 onHighlightSelection: _saveHighlightedQuote,
+                                onNoteSelection: (quote, page) =>
+                                    _openNoteEditor(
+                                  quote: quote,
+                                  pageIndex: page,
+                                ),
                                 onBrightnessDelta: _handleBrightnessDelta,
                                 onLookupWordInContext: _lookupWordInContext,
                               ),
                   ),
                 ],
               ),
+              if (_appearance.pageMode == ReaderPageMode.scroll &&
+                  !_loadingChapter)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: _openTocAndBookmarksSheet,
+                    child: Container(
+                      padding: const EdgeInsets.fromLTRB(14, 5, 14, 7),
+                      color: palette.background.withOpacity(0.92),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(2),
+                            child: LinearProgressIndicator(
+                              value: _overallProgress,
+                              minHeight: 3,
+                              backgroundColor:
+                                  palette.secondaryText.withOpacity(0.2),
+                              color: palette.accent,
+                            ),
+                          ),
+                          const SizedBox(height: 3),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  '${_currentChapterIndex + 1}. $currentChapterTitle',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: palette.secondaryText,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Text(
+                                '${(_overallProgress * 100).round()}%',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                  color: palette.accent,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
               if (_autoScrollEnabled)
                 Positioned(
                   right: 12,
@@ -2719,6 +4547,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
                     ),
                   ),
                 ),
+              if (_ttsPlaying || _ttsCurrentUnit != null)
+                _buildTtsBar(palette),
               if (_showBrightnessHud)
                 Center(
                   child: IgnorePointer(
@@ -2770,196 +4600,237 @@ class _ReaderScreenState extends State<ReaderScreen> {
     }
 
     final fontFam = _appearance.flutterFontFamily;
+    final screenSize = MediaQuery.of(context).size;
 
-    return GestureDetector(
+    return Listener(
       behavior: HitTestBehavior.translucent,
-      onVerticalDragUpdate: (details) {
-        final w = MediaQuery.of(context).size.width;
-        final h = MediaQuery.of(context).size.height;
-        if (details.localPosition.dx < w * 0.16 && h > 0) {
-          final delta = -(details.primaryDelta ?? 0) / h;
-          _handleBrightnessDelta(delta);
-        }
+      onPointerDown: (event) {
+        _scrollTapDownTime = DateTime.now();
+        _scrollTapDownPos = event.position;
+        _scrollTapHandled = false;
       },
-      child: SelectionArea(
-        onSelectionChanged: (SelectedContent? content) {
-          _scrollSelectedText = content?.plainText ?? '';
+      onPointerUp: (event) {
+        final downTime = _scrollTapDownTime;
+        final downPos = _scrollTapDownPos;
+        _scrollTapDownTime = null;
+        _scrollTapDownPos = null;
+        if (downTime == null || downPos == null) return;
+        final elapsed = DateTime.now().difference(downTime).inMilliseconds;
+        final distance = (event.position - downPos).distance;
+        if (elapsed > 240 || distance > 14.0) return;
+        final localPos = event.localPosition;
+        Future.delayed(const Duration(milliseconds: 30), () {
+          if (!mounted || _scrollTapHandled) return;
+          _handleScrollTapUp(localPos, screenSize);
+        });
+      },
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onVerticalDragUpdate: (details) {
+          final w = screenSize.width;
+          final h = screenSize.height;
+          if (details.localPosition.dx < w * 0.16 && h > 0) {
+            final delta = -(details.primaryDelta ?? 0) / h;
+            _handleBrightnessDelta(delta);
+          }
         },
-        contextMenuBuilder: (context, selectableRegionState) {
-          final cleanText = _scrollSelectedText.trim();
-          final items = <ContextMenuButtonItem>[
-            if (cleanText.isNotEmpty) ...[
-              ContextMenuButtonItem(
-                label: 'Перевести',
-                onPressed: () {
-                  selectableRegionState.hideToolbar();
-                  _showSelectionTranslationSheet(cleanText);
-                },
-              ),
-              ContextMenuButtonItem(
-                label: 'В словарь',
-                onPressed: () {
-                  selectableRegionState.hideToolbar();
-                  _saveToDictionaryDirectly(cleanText);
-                },
-              ),
-              ContextMenuButtonItem(
-                label: 'В цитаты',
-                onPressed: () {
-                  selectableRegionState.hideToolbar();
-                  _saveHighlightedQuote(cleanText, 0xFFFFD54F, 0);
-                },
-              ),
-            ],
-            ...selectableRegionState.contextMenuButtonItems,
-          ];
-          return AdaptiveTextSelectionToolbar.buttonItems(
-            anchors: selectableRegionState.contextMenuAnchors,
-            buttonItems: items,
-          );
-        },
-        child: ListView.builder(
-          controller: _scrollController,
-          padding: EdgeInsets.fromLTRB(
-            _appearance.horizontalMargin,
-            18,
-            _appearance.horizontalMargin,
-            56,
-          ),
-          itemCount: _scrollEntries.length,
-          itemBuilder: (context, index) {
-            final entry = _scrollEntries[index];
-
-            if (entry.isChapterHeader) {
-              return Padding(
-                padding: EdgeInsets.only(
-                  top: entry.chapterIndex == _currentChapterIndex ? 0 : 28,
-                  bottom: 18,
+        child: SelectionArea(
+          onSelectionChanged: (SelectedContent? content) {
+            _scrollSelectedText = content?.plainText ?? '';
+          },
+          contextMenuBuilder: (context, selectableRegionState) {
+            final cleanText = _scrollSelectedText.trim();
+            final items = <ContextMenuButtonItem>[
+              if (cleanText.isNotEmpty) ...[
+                ContextMenuButtonItem(
+                  label: 'Перевести',
+                  onPressed: () {
+                    selectableRegionState.hideToolbar();
+                    _showSelectionTranslationSheet(cleanText);
+                  },
                 ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    if (entry.chapterIndex != _currentChapterIndex)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 16),
-                        child: Divider(
-                          color: palette.secondaryText.withOpacity(0.25),
-                        ),
-                      ),
-                    Text(
-                      entry.chapterTitle,
-                      style: TextStyle(
-                        fontFamily: fontFam,
-                        fontSize: _appearance.fontSize + 5,
-                        fontWeight: FontWeight.bold,
-                        height: 1.3,
-                        color: palette.text,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      '~${entry.minutesEstimate} мин чтения в главе',
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: palette.secondaryText,
-                      ),
-                    ),
-                  ],
+                ContextMenuButtonItem(
+                  label: 'В словарь',
+                  onPressed: () {
+                    selectableRegionState.hideToolbar();
+                    _saveToDictionaryDirectly(cleanText);
+                  },
                 ),
-              );
-            }
-
-            final p = entry.paragraph!;
-            final hasTranslation = p.isTranslated;
-            final translatedStyle = TextStyle(
-              fontFamily: fontFam,
-              fontSize: _appearance.fontSize,
-              height: _appearance.lineHeight,
-              color: palette.text,
-            );
-            final originalStyle = TextStyle(
-              fontFamily: fontFam,
-              fontSize: (_appearance.fontSize - 3.5).clamp(11.0, 24.0),
-              height: 1.38,
-              color: palette.secondaryText,
-              fontStyle: FontStyle.italic,
-            );
-
-            final formattedSrc = _appearance.paragraphIndent
-                ? '\u00A0\u00A0\u00A0\u00A0${p.sourceText.trim()}'
-                : p.sourceText.trim();
-
-            return Padding(
-              padding: const EdgeInsets.only(bottom: 12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (_appearance.isOriginalOnly)
-                    Text(
-                      formattedSrc,
-                      textAlign: _appearance.textAlign,
-                      style: translatedStyle,
-                    )
-                  else if (hasTranslation && _appearance.showOriginal)
-                    _buildScrollInteractiveText(
-                      palette: palette,
-                      chapterIndex: entry.chapterIndex,
-                      paragraph: p,
-                      text: p.translatedText!,
-                      baseStyle: translatedStyle,
-                      isOriginalText: false,
-                    )
-                  else if (hasTranslation)
-                    Text(
-                      _appearance.paragraphIndent
-                          ? '\u00A0\u00A0\u00A0\u00A0${p.translatedText!.trim()}'
-                          : p.translatedText!.trim(),
-                      textAlign: _appearance.textAlign,
-                      style: translatedStyle,
-                    )
-                  else
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Expanded(
-                          child: Text(
-                            formattedSrc,
-                            textAlign: _appearance.textAlign,
-                            style: TextStyle(
-                              fontFamily: fontFam,
-                              fontSize: _appearance.fontSize - 1,
-                              height: _appearance.lineHeight,
-                              color: palette.secondaryText,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        TextButton(
-                          onPressed: () => _startQueue(
-                            overrideMode: TranslateMode.specificChapter,
-                          ),
-                          child: Text(
-                            'Перевести',
-                            style: TextStyle(color: palette.accent),
-                          ),
-                        ),
-                      ],
-                    ),
-                  if (_appearance.showOriginal && hasTranslation) ...[
-                    const SizedBox(height: 5),
-                    _buildScrollInteractiveText(
-                      palette: palette,
-                      chapterIndex: entry.chapterIndex,
-                      paragraph: p,
-                      text: p.sourceText,
-                      baseStyle: originalStyle,
-                      isOriginalText: true,
-                    ),
-                  ],
-                ],
-              ),
+                ContextMenuButtonItem(
+                  label: 'Выделить',
+                  onPressed: () {
+                    selectableRegionState.hideToolbar();
+                    _saveHighlightedQuote(cleanText, 0xFFFFD54F, 0);
+                  },
+                ),
+                ContextMenuButtonItem(
+                  label: 'Заметка',
+                  onPressed: () {
+                    selectableRegionState.hideToolbar();
+                    _openNoteEditor(quote: cleanText);
+                  },
+                ),
+              ],
+              ...selectableRegionState.contextMenuButtonItems,
+            ];
+            return AdaptiveTextSelectionToolbar.buttonItems(
+              anchors: selectableRegionState.contextMenuAnchors,
+              buttonItems: items,
             );
           },
+          child: ListView.builder(
+            key: _scrollViewportKey,
+            controller: _scrollController,
+            padding: EdgeInsets.fromLTRB(
+              _appearance.horizontalMargin,
+              18,
+              _appearance.horizontalMargin,
+              72,
+            ),
+            itemCount: _scrollEntries.length,
+            itemBuilder: (context, index) {
+              final entry = _scrollEntries[index];
+              Widget child;
+
+              if (entry.isChapterHeader) {
+                child = Padding(
+                  padding: EdgeInsets.only(
+                    top: entry.chapterIndex == _currentChapterIndex ? 0 : 28,
+                    bottom: 18,
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (entry.chapterIndex != _currentChapterIndex)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 16),
+                          child: Divider(
+                            color: palette.secondaryText.withOpacity(0.25),
+                          ),
+                        ),
+                      Text(
+                        entry.chapterTitle,
+                        style: TextStyle(
+                          fontFamily: fontFam,
+                          fontSize: _appearance.fontSize + 5,
+                          fontWeight: FontWeight.bold,
+                          height: 1.3,
+                          color: palette.text,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        '~${entry.minutesEstimate} мин чтения в главе',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: palette.secondaryText,
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              } else {
+                final p = entry.paragraph!;
+                final hasTranslation = p.isTranslated;
+                final translatedStyle = TextStyle(
+                  fontFamily: fontFam,
+                  fontSize: _appearance.fontSize,
+                  height: _appearance.lineHeight,
+                  color: palette.text,
+                );
+                final originalStyle = TextStyle(
+                  fontFamily: fontFam,
+                  fontSize: (_appearance.fontSize - 3.5).clamp(11.0, 24.0),
+                  height: 1.38,
+                  color: palette.secondaryText,
+                  fontStyle: FontStyle.italic,
+                );
+
+                child = Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (_appearance.isOriginalOnly)
+                        _scrollPlainText(
+                          rawText: p.sourceText,
+                          palette: palette,
+                          chapterIndex: entry.chapterIndex,
+                          paragraphOrder: p.orderIndex,
+                          style: translatedStyle,
+                          isOriginalText: true,
+                        )
+                      else if (hasTranslation && _appearance.showOriginal)
+                        _buildScrollInteractiveText(
+                          palette: palette,
+                          chapterIndex: entry.chapterIndex,
+                          paragraph: p,
+                          text: p.translatedText!,
+                          baseStyle: translatedStyle,
+                          isOriginalText: false,
+                        )
+                      else if (hasTranslation)
+                        _scrollPlainText(
+                          rawText: p.translatedText!,
+                          palette: palette,
+                          chapterIndex: entry.chapterIndex,
+                          paragraphOrder: p.orderIndex,
+                          style: translatedStyle,
+                          isOriginalText: false,
+                        )
+                      else
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Expanded(
+                              child: _scrollPlainText(
+                                rawText: p.sourceText,
+                                palette: palette,
+                                chapterIndex: entry.chapterIndex,
+                                paragraphOrder: p.orderIndex,
+                                style: TextStyle(
+                                  fontFamily: fontFam,
+                                  fontSize: _appearance.fontSize - 1,
+                                  height: _appearance.lineHeight,
+                                  color: palette.secondaryText,
+                                ),
+                                isOriginalText: true,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            TextButton(
+                              onPressed: () => _startQueue(
+                                overrideMode: TranslateMode.specificChapter,
+                              ),
+                              child: Text(
+                                'Перевести',
+                                style: TextStyle(color: palette.accent),
+                              ),
+                            ),
+                          ],
+                        ),
+                      if (_appearance.showOriginal && hasTranslation) ...[
+                        const SizedBox(height: 5),
+                        _buildScrollInteractiveText(
+                          palette: palette,
+                          chapterIndex: entry.chapterIndex,
+                          paragraph: p,
+                          text: p.sourceText,
+                          baseStyle: originalStyle,
+                          isOriginalText: true,
+                        ),
+                      ],
+                    ],
+                  ),
+                );
+              }
+
+              return KeyedSubtree(
+                key: _scrollEntryKeyFor(entry),
+                child: child,
+              );
+            },
+          ),
         ),
       ),
     );

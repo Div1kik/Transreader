@@ -1,0 +1,38 @@
+# Flutter / Dart
+.dart_tool/
+.packages
+.pub-cache/
+.pub/
+build/
+.flutter-plugins
+.flutter-plugins-dependencies
+*migrate_working_dir/
+*.iml
+.idea/
+.vscode/
+android/
+ios/
+linux/
+macos/
+windows/
+web/
+
+# Python server artifacts
+server/__pycache__/
+server/*.db
+server/*.db-*
+server/files/
+server/*.log
+*.pyc
+
+# Secrets / signing keys (never commit)
+*.jks
+*.keystore
+*.b64
+password.txt
+key.properties
+.env
+
+# OS
+.DS_Store
+Thumbs.db

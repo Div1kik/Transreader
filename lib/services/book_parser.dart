@@ -379,6 +379,8 @@ class BookParser {
       '',
     );
     String author = '';
+    String series = '';
+    int seriesIndex = 0;
     String? coverBase64;
     final chapters = <Chapter>[];
     final paragraphs = <ParagraphItem>[];
@@ -428,6 +430,23 @@ class BookParser {
             .trim();
         if (dcCreator != null && dcCreator.isNotEmpty) {
           author = dcCreator;
+        }
+
+        // Цикл/серия: calibre:series / EPUB3 belongs-to-collection
+        for (final meta in opfXml
+            .findAllElements('*')
+            .where((e) => e.name.local == 'meta')) {
+          final name = (meta.getAttribute('name') ?? '').toLowerCase();
+          final property = (meta.getAttribute('property') ?? '').toLowerCase();
+          final content = (meta.getAttribute('content') ?? '').trim();
+          final value = content.isNotEmpty ? content : meta.innerText.trim();
+          if (name == 'calibre:series' ||
+              property == 'belongs-to-collection') {
+            if (series.isEmpty && value.isNotEmpty) series = value;
+          } else if (name == 'calibre:series_index' ||
+              property == 'group-position') {
+            if (seriesIndex == 0) seriesIndex = _parseSeriesIndex(value);
+          }
         }
 
         final manifestMap = <String, String>{};
@@ -581,6 +600,8 @@ class BookParser {
         format: 'EPUB',
         coverBase64: coverBase64,
         totalChapters: chapters.length,
+        series: series,
+        seriesIndex: seriesIndex,
       ),
       chapters: chapters,
       paragraphs: paragraphs,
@@ -601,15 +622,47 @@ class BookParser {
             : fileName.replaceAll(RegExp(r'\.fb2$', caseSensitive: false), '');
 
     String author = '';
-    final authorEl = document.findAllElements('author').firstOrNull;
-    if (authorEl != null) {
+    String series = '';
+    int seriesIndex = 0;
+    final titleInfo = document.findAllElements('title-info').firstOrNull;
+    final authorScope = titleInfo ?? document;
+    final authorCandidates = authorScope.findElements('author').isNotEmpty
+        ? authorScope.findElements('author').toList()
+        : document.findAllElements('author').toList();
+    final authorNames = <String>[];
+    for (final authorEl in authorCandidates) {
       final first =
           authorEl.findElements('first-name').firstOrNull?.innerText.trim() ??
+              '';
+      final middle =
+          authorEl.findElements('middle-name').firstOrNull?.innerText.trim() ??
               '';
       final last =
           authorEl.findElements('last-name').firstOrNull?.innerText.trim() ??
               '';
-      author = '$first $last'.trim();
+      final nick =
+          authorEl.findElements('nickname').firstOrNull?.innerText.trim() ??
+              '';
+      final fullName = [first, last].where((s) => s.isNotEmpty).join(' ');
+      final composed = [
+        first,
+        middle,
+        last,
+      ].where((s) => s.isNotEmpty).join(' ');
+      final display = composed.isNotEmpty
+          ? composed
+          : (nick.isNotEmpty ? nick : fullName);
+      if (display.isNotEmpty && !authorNames.contains(display)) {
+        authorNames.add(display);
+      }
+    }
+    author = authorNames.join(', ');
+
+    final sequenceEl = titleInfo?.findElements('sequence').firstOrNull ??
+        document.findAllElements('sequence').firstOrNull;
+    if (sequenceEl != null) {
+      series = (sequenceEl.getAttribute('name') ?? '').trim();
+      seriesIndex = _parseSeriesIndex(sequenceEl.getAttribute('number'));
     }
 
     String? coverBase64;
@@ -667,6 +720,8 @@ class BookParser {
         bookId,
         author: author,
         coverBase64: coverBase64,
+        series: series,
+        seriesIndex: seriesIndex,
       );
     }
 
@@ -732,6 +787,8 @@ class BookParser {
         format: 'FB2',
         coverBase64: coverBase64,
         totalChapters: chapters.length,
+        series: series,
+        seriesIndex: seriesIndex,
       ),
       chapters: chapters,
       paragraphs: paragraphs,
@@ -839,6 +896,8 @@ class BookParser {
     String bookId, {
     String author = '',
     String? coverBase64,
+    String series = '',
+    int seriesIndex = 0,
   }) {
     const chunkSize = 40;
     final chapters = <Chapter>[];
@@ -880,9 +939,24 @@ class BookParser {
         format: format,
         coverBase64: coverBase64,
         totalChapters: chapters.length,
+        series: series,
+        seriesIndex: seriesIndex,
       ),
       chapters: chapters,
       paragraphs: paragraphs,
     );
+  }
+
+  static int _parseSeriesIndex(String? raw) {
+    if (raw == null) return 0;
+    final clean = raw.trim().replaceAll(',', '.');
+    if (clean.isEmpty) return 0;
+    final asDouble = double.tryParse(clean);
+    if (asDouble != null) {
+      if (asDouble <= 0) return 0;
+      return asDouble.round();
+    }
+    final digits = RegExp(r'\d+').firstMatch(clean)?.group(0);
+    return int.tryParse(digits ?? '') ?? 0;
   }
 }

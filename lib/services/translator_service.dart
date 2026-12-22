@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:google_mlkit_translation/google_mlkit_translation.dart';
 import 'package:http/http.dart' as http;
+import 'neural_translator_service.dart';
 import 'offline_translator_service.dart';
 import 'settings_service.dart';
 
@@ -108,6 +109,23 @@ class TranslatorService {
         : TranslateLanguage.english;
     final effectiveTarget = _isCyrillic(clean) ? 'English' : targetLanguage;
 
+    if (settings.engineMode == TranslationEngineMode.offlineNeural) {
+      try {
+        final translated = await _translateWithNeural(
+          [clean],
+          effectiveTarget,
+          null,
+        );
+        return translated.isNotEmpty ? translated.first.translation : '';
+      } catch (_) {
+        return OfflineTranslatorService.instance.translateText(
+          clean,
+          source: sourceLang,
+          targetLanguage: effectiveTarget,
+        );
+      }
+    }
+
     if (settings.engineMode == TranslationEngineMode.offlineLocal ||
         !settings.hasAnyOnlineKey) {
       return OfflineTranslatorService.instance.translateText(
@@ -186,6 +204,59 @@ class TranslatorService {
     return results;
   }
 
+  /// Офлайн-нейроперевод (OPUS-MT через ONNX Runtime).
+  /// Поддерживаемые пары (EN↔RU) идут через нейромодель, если она скачана;
+  /// остальные языки и пары автоматически переводятся через ML Kit.
+  Future<List<TranslatedParagraphOutput>> _translateWithNeural(
+    List<String> paragraphs,
+    String targetLanguage,
+    void Function(String activeModel)? onModelSelected,
+  ) async {
+    final results = <TranslatedParagraphOutput>[];
+    bool announced = false;
+    for (final p in paragraphs) {
+      final model = NeuralTranslatorService.instance.modelForText(
+        text: p,
+        targetLanguage: targetLanguage,
+      );
+      if (model == null) {
+        final tr = await OfflineTranslatorService.instance.translateText(
+          p,
+          targetLanguage: targetLanguage,
+        );
+        results.add(TranslatedParagraphOutput(translation: tr));
+        continue;
+      }
+      final installed =
+          await NeuralTranslatorService.instance.isInstalled(model.id);
+      if (!installed) {
+        if (settings.fallbackToOfflineOnError) {
+          final tr = await OfflineTranslatorService.instance.translateText(
+            p,
+            targetLanguage: targetLanguage,
+          );
+          results.add(TranslatedParagraphOutput(translation: tr));
+          continue;
+        }
+        throw Exception(
+          'Офлайн-нейромодель «${model.title}» не скачана. '
+          'Откройте Настройки → Офлайн-нейроперевод и скачайте модель '
+          '(или включите страховку офлайн-переводом при сбое в настройках).',
+        );
+      }
+      if (!announced) {
+        announced = true;
+        onModelSelected?.call('Офлайн OPUS-MT (${model.id})');
+      }
+      final tr = await NeuralTranslatorService.instance.translate(
+        modelId: model.id,
+        text: p,
+      );
+      results.add(TranslatedParagraphOutput(translation: tr));
+    }
+    return results;
+  }
+
   Future<List<TranslatedParagraphOutput>> translateBatchWithAlignments({
     required List<String> paragraphs,
     required List<String> previousContext,
@@ -193,6 +264,10 @@ class TranslatorService {
     void Function(String activeModel)? onModelSelected,
   }) async {
     if (paragraphs.isEmpty) return [];
+
+    if (settings.engineMode == TranslationEngineMode.offlineNeural) {
+      return _translateWithNeural(paragraphs, targetLanguage, onModelSelected);
+    }
 
     if (settings.engineMode == TranslationEngineMode.offlineLocal) {
       return _translateWithOfflineMlKit(

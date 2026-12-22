@@ -187,7 +187,9 @@ class TranslationQueueController {
     );
 
     final isOfflineMode =
-        translator.settings.engineMode == TranslationEngineMode.offlineLocal;
+        translator.settings.engineMode == TranslationEngineMode.offlineLocal ||
+            translator.settings.engineMode ==
+                TranslationEngineMode.offlineNeural;
 
     try {
       for (final chapter in targetChapters) {

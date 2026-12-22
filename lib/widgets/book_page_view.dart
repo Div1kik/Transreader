@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import '../models/book_models.dart';
 import '../models/reader_theme_settings.dart';
+import '../utils/highlight_matcher.dart';
 
 class BookPageSlice {
   final String? chapterHeader;
@@ -22,7 +23,23 @@ class BookPageView extends StatefulWidget {
   final ReaderAppearance appearance;
   final ReaderPalette palette;
   final int initialPage;
+
+  /// Якорь позиции чтения: orderIndex абзаца, который должен оказаться на
+  /// открытой странице. Позволяет переключать режимы и менять шрифт без
+  /// перескока назад.
+  final int? initialAnchorParagraphOrder;
+  final double initialAnchorParagraphFraction;
+
+  /// Общий прогресс по книге (0..1) для подписи внизу страницы.
+  final double? bookProgressPercent;
+
+  /// Текущее озвучиваемое предложение (для подсветки при TTS).
+  final int? ttsParagraphOrder;
+  final bool ttsIsOriginal;
+  final int? ttsStart;
+  final int? ttsEnd;
   final ValueChanged<int>? onPageChanged;
+  final ValueChanged<int>? onAnchorParagraphChanged;
   final VoidCallback? onNextChapter;
   final VoidCallback? onPrevChapter;
   final VoidCallback? onCenterTap;
@@ -31,6 +48,7 @@ class BookPageView extends StatefulWidget {
   final ValueChanged<String> onSaveSelectionToDictionary;
   final void Function(String quoteText, int colorHex, int currentPage)
       onHighlightSelection;
+  final void Function(String quoteText, int currentPage) onNoteSelection;
   final ValueChanged<double>? onBrightnessDelta;
   final Future<String> Function({
     required String tappedWord,
@@ -47,7 +65,15 @@ class BookPageView extends StatefulWidget {
     required this.appearance,
     required this.palette,
     this.initialPage = 0,
+    this.initialAnchorParagraphOrder,
+    this.initialAnchorParagraphFraction = 0.0,
+    this.bookProgressPercent,
+    this.ttsParagraphOrder,
+    this.ttsIsOriginal = false,
+    this.ttsStart,
+    this.ttsEnd,
     this.onPageChanged,
+    this.onAnchorParagraphChanged,
     this.onNextChapter,
     this.onPrevChapter,
     this.onCenterTap,
@@ -55,6 +81,7 @@ class BookPageView extends StatefulWidget {
     required this.onTranslateSelection,
     required this.onSaveSelectionToDictionary,
     required this.onHighlightSelection,
+    required this.onNoteSelection,
     this.onBrightnessDelta,
     required this.onLookupWordInContext,
   });
@@ -67,6 +94,7 @@ class _BookPageViewState extends State<BookPageView>
     with SingleTickerProviderStateMixin {
   List<BookPageSlice> _pages = [];
   int _currentPage = 0;
+  int? _anchorOrder;
   bool _pendingLastPage = false;
   Size? _lastSize;
   String? _lastLayoutSignature;
@@ -154,9 +182,37 @@ class _BookPageViewState extends State<BookPageView>
     }
   }
 
+  int? _anchorForPage(int pageIndex) {
+    if (_pages.isEmpty) return null;
+    final safe = pageIndex.clamp(0, _pages.length - 1);
+    final items = _pages[safe].items;
+    if (items.isEmpty) return null;
+    return items.first.orderIndex;
+  }
+
+  int? _pageIndexForParagraph(int paragraphOrder) {
+    for (int i = 0; i < _pages.length; i++) {
+      for (final p in _pages[i].items) {
+        if (p.orderIndex == paragraphOrder) return i;
+      }
+    }
+    return null;
+  }
+
+  void _notifyPosition() {
+    if (!mounted) return;
+    widget.onPageChanged?.call(_currentPage);
+    final anchor = _anchorForPage(_currentPage);
+    if (anchor != null) {
+      _anchorOrder = anchor;
+      widget.onAnchorParagraphChanged?.call(anchor);
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    _anchorOrder = widget.initialAnchorParagraphOrder;
     _applyInitialPage(widget.initialPage);
     _curlController = AnimationController(
       vsync: this,
@@ -174,8 +230,21 @@ class _BookPageViewState extends State<BookPageView>
   @override
   void didUpdateWidget(covariant BookPageView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.chapterTitle != widget.chapterTitle ||
-        oldWidget.initialPage != widget.initialPage) {
+    final chapterChanged = oldWidget.chapterTitle != widget.chapterTitle;
+    final pageChanged = oldWidget.initialPage != widget.initialPage;
+    final anchorChanged =
+        oldWidget.initialAnchorParagraphOrder !=
+                widget.initialAnchorParagraphOrder ||
+            oldWidget.initialAnchorParagraphFraction !=
+                widget.initialAnchorParagraphFraction;
+
+    if (chapterChanged || pageChanged || anchorChanged) {
+      if (chapterChanged || anchorChanged) {
+        _anchorOrder = widget.initialAnchorParagraphOrder;
+      } else if (pageChanged) {
+        // Страница задана извне (автолистание, кнопки громкости) — следуем ей.
+        _anchorOrder = null;
+      }
       _applyInitialPage(widget.initialPage);
       if (_pages.isNotEmpty) {
         _resolvePageAfterPagination();
@@ -183,7 +252,7 @@ class _BookPageViewState extends State<BookPageView>
     }
   }
 
-  void _resolvePageAfterPagination({double? preserveRatio}) {
+  void _resolvePageAfterPagination() {
     if (_pages.isEmpty) {
       _currentPage = 0;
       _pendingLastPage = false;
@@ -192,25 +261,26 @@ class _BookPageViewState extends State<BookPageView>
     if (_pendingLastPage) {
       _currentPage = _pages.length - 1;
       _pendingLastPage = false;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) widget.onPageChanged?.call(_currentPage);
-      });
+      _anchorOrder = _anchorForPage(_currentPage);
+      WidgetsBinding.instance.addPostFrameCallback((_) => _notifyPosition());
       return;
     }
-    if (preserveRatio != null && _pages.length > 1) {
-      _currentPage = (preserveRatio * (_pages.length - 1))
-          .round()
-          .clamp(0, _pages.length - 1);
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) widget.onPageChanged?.call(_currentPage);
-      });
-      return;
+    final anchor = _anchorOrder;
+    if (anchor != null) {
+      final anchorPage = _pageIndexForParagraph(anchor);
+      if (anchorPage != null) {
+        _currentPage = anchorPage;
+        WidgetsBinding.instance.addPostFrameCallback((_) => _notifyPosition());
+        return;
+      }
     }
     if (_currentPage >= _pages.length) {
       _currentPage = (_pages.length - 1).clamp(0, _pages.length - 1);
     } else if (_currentPage < 0) {
       _currentPage = 0;
     }
+    _anchorOrder ??= _anchorForPage(_currentPage);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _notifyPosition());
   }
 
   @override
@@ -349,6 +419,7 @@ class _BookPageViewState extends State<BookPageView>
     }
     setState(() {
       _currentPage = target;
+      _anchorOrder = _anchorForPage(target);
       _dragProgress = 0.0;
       _curlController.value = 0.0;
       _selectedText = '';
@@ -357,6 +428,8 @@ class _BookPageViewState extends State<BookPageView>
       _highlightedTranslatedTokenIndex = null;
     });
     widget.onPageChanged?.call(_currentPage);
+    final anchor = _anchorOrder;
+    if (anchor != null) widget.onAnchorParagraphChanged?.call(anchor);
   }
 
   Future<void> _animateCurlTo(double endValue, int? nextPageIndex) async {
@@ -616,18 +689,65 @@ class _BookPageViewState extends State<BookPageView>
     }
   }
 
-  Color? _findSavedHighlightColor(String paragraphText) {
-    final cleanP = paragraphText.trim();
-    if (cleanP.isEmpty) return null;
-    for (final b in widget.chapterBookmarks) {
-      final q = b.quoteText.trim();
-      if (q.length >= 4 && (cleanP.contains(q) || q.contains(cleanP))) {
-        return Color(b.colorHex).withOpacity(
-          widget.palette.brightness == Brightness.dark ? 0.25 : 0.45,
-        );
-      }
+  double get _highlightOpacity =>
+      widget.palette.brightness == Brightness.dark ? 0.32 : 0.48;
+
+  List<HighlightRange> _highlightRangesFor(
+    String formattedText,
+    ParagraphItem paragraph,
+  ) {
+    return HighlightMatcher.findRanges(
+      text: formattedText,
+      bookmarks: widget.chapterBookmarks,
+      paragraphOrder: paragraph.orderIndex,
+      opacity: _highlightOpacity,
+    );
+  }
+
+  HighlightRange? _ttsRangeFor(
+    ParagraphItem paragraph,
+    String formatted,
+    bool isOriginalText,
+  ) {
+    if (widget.ttsParagraphOrder == null ||
+        paragraph.orderIndex != widget.ttsParagraphOrder ||
+        widget.ttsIsOriginal != isOriginalText) {
+      return null;
     }
-    return null;
+    final start = widget.ttsStart;
+    final end = widget.ttsEnd;
+    if (start == null || end == null) return null;
+    final prefix = widget.appearance.paragraphIndent ? 4 : 0;
+    final s = (prefix + start).clamp(0, formatted.length).toInt();
+    final e = (prefix + end).clamp(0, formatted.length).toInt();
+    if (e <= s) return null;
+    return HighlightRange(
+      start: s,
+      end: e,
+      color: widget.palette.accent.withOpacity(0.35),
+    );
+  }
+
+  Widget _buildHighlightedPlainText({
+    required String rawText,
+    required ParagraphItem paragraph,
+    required TextStyle style,
+    required bool isOriginalText,
+  }) {
+    final formatted = _formatParagraphText(rawText);
+    final savedRanges = _highlightRangesFor(formatted, paragraph);
+    final ttsRange = _ttsRangeFor(paragraph, formatted, isOriginalText);
+    final ranges = HighlightMatcher.mergeWithPriority(savedRanges, ttsRange);
+    if (ranges.isEmpty) {
+      return Text(formatted, textAlign: widget.appearance.textAlign, style: style);
+    }
+    return Text.rich(
+      TextSpan(
+        style: style,
+        children: HighlightMatcher.buildSpans(formatted, ranges),
+      ),
+      textAlign: widget.appearance.textAlign,
+    );
   }
 
   Widget _buildInteractiveBilingualText({
@@ -647,24 +767,38 @@ class _BookPageViewState extends State<BookPageView>
         ? const Color(0xFFD98A3C).withOpacity(0.38)
         : const Color(0xFFFFD54F).withOpacity(0.78);
 
-    final savedQuoteBg = _findSavedHighlightColor(rawText);
+    final savedRanges = _highlightRangesFor(text, paragraph);
+    final ttsRange = _ttsRangeFor(paragraph, text, isOriginalText);
 
     final tokens = _tokenize(text);
     final spans = <InlineSpan>[];
+    int charPos = 0;
 
     for (int i = 0; i < tokens.length; i++) {
       final token = tokens[i];
+      final tokenStart = charPos;
+      final tokenEnd = charPos + token.length;
+      charPos = tokenEnd;
       final norm = _normalizeWord(token);
       final isWord = norm.isNotEmpty;
       final isHighlighted =
           isWord && activeTokenIndex != null && i == activeTokenIndex;
+      final ttsColor = ttsRange != null &&
+              tokenStart < ttsRange.end &&
+              tokenEnd > ttsRange.start
+          ? ttsRange.color
+          : null;
+      final savedColor = ttsColor ??
+          (savedRanges.isEmpty
+              ? null
+              : HighlightMatcher.colorAt(savedRanges, tokenStart, tokenEnd));
 
       if (!isWord) {
         spans.add(
           TextSpan(
             text: token,
-            style: savedQuoteBg != null
-                ? baseStyle.copyWith(backgroundColor: savedQuoteBg)
+            style: savedColor != null
+                ? baseStyle.copyWith(backgroundColor: savedColor)
                 : null,
           ),
         );
@@ -678,8 +812,8 @@ class _BookPageViewState extends State<BookPageView>
                     backgroundColor: markerColor,
                     fontWeight: FontWeight.w600,
                   )
-                : savedQuoteBg != null
-                    ? baseStyle.copyWith(backgroundColor: savedQuoteBg)
+                : savedColor != null
+                    ? baseStyle.copyWith(backgroundColor: savedColor)
                     : null,
             recognizer: TapGestureRecognizer()
               ..onTap = () {
@@ -724,17 +858,17 @@ class _BookPageViewState extends State<BookPageView>
           },
         ),
         ContextMenuButtonItem(
-          label: 'Цитата (жёлт.)',
+          label: 'Выделить',
           onPressed: () {
             selectableRegionState.hideToolbar();
             widget.onHighlightSelection(cleanText, 0xFFFFD54F, _currentPage);
           },
         ),
         ContextMenuButtonItem(
-          label: 'Цитата (зел.)',
+          label: 'Заметка',
           onPressed: () {
             selectableRegionState.hideToolbar();
-            widget.onHighlightSelection(cleanText, 0xFF81C784, _currentPage);
+            widget.onNoteSelection(cleanText, _currentPage);
           },
         ),
       ],
@@ -852,7 +986,8 @@ class _BookPageViewState extends State<BookPageView>
                 ),
                 const SizedBox(width: 8),
                 Text(
-                  '~$minsLeft мин • Стр. ${safeIdx + 1}/${_pages.length}',
+                  '~$minsLeft мин • Стр. ${safeIdx + 1}/${_pages.length}'
+                  '${widget.bookProgressPercent != null ? ' • ${(widget.bookProgressPercent! * 100).round()}%' : ''}',
                   style: TextStyle(
                     fontSize: 11,
                     fontWeight: FontWeight.w500,
@@ -869,31 +1004,27 @@ class _BookPageViewState extends State<BookPageView>
 
   Widget _buildParagraphBlock(ParagraphItem p) {
     final fontFam = widget.appearance.flutterFontFamily;
-    final align = widget.appearance.textAlign;
 
     if (widget.appearance.isOriginalOnly) {
-      final quoteBg = _findSavedHighlightColor(p.sourceText);
-      return Text(
-        _formatParagraphText(p.sourceText),
-        textAlign: align,
+      return _buildHighlightedPlainText(
+        rawText: p.sourceText,
+        paragraph: p,
+        isOriginalText: true,
         style: TextStyle(
           fontFamily: fontFam,
           fontSize: widget.appearance.fontSize,
           height: widget.appearance.lineHeight,
           color: widget.palette.text,
-          backgroundColor: quoteBg,
         ),
       );
     }
 
     if (p.isTranslated) {
-      final quoteBg = _findSavedHighlightColor(p.translatedText!);
       final translatedStyle = TextStyle(
         fontFamily: fontFam,
         fontSize: widget.appearance.fontSize,
         height: widget.appearance.lineHeight,
         color: widget.palette.text,
-        backgroundColor: quoteBg,
       );
       final originalStyle = TextStyle(
         fontFamily: fontFam,
@@ -924,9 +1055,10 @@ class _BookPageViewState extends State<BookPageView>
         );
       }
 
-      return Text(
-        _formatParagraphText(p.translatedText!),
-        textAlign: align,
+      return _buildHighlightedPlainText(
+        rawText: p.translatedText!,
+        paragraph: p,
+        isOriginalText: false,
         style: translatedStyle,
       );
     }
@@ -934,9 +1066,10 @@ class _BookPageViewState extends State<BookPageView>
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          _formatParagraphText(p.sourceText),
-          textAlign: align,
+        _buildHighlightedPlainText(
+          rawText: p.sourceText,
+          paragraph: p,
+          isOriginalText: true,
           style: TextStyle(
             fontFamily: fontFam,
             fontSize: widget.appearance.fontSize - 1,
@@ -1114,17 +1247,10 @@ class _BookPageViewState extends State<BookPageView>
         final signature = _buildSignature(size, textScaler);
 
         if (_lastLayoutSignature != signature || _lastSize != size) {
-          final hadExistingPages = _pages.isNotEmpty &&
-              _lastLayoutSignature != null &&
-              !_pendingLastPage;
-          final prevRatio = hadExistingPages && _pages.length > 1
-              ? (_currentPage / (_pages.length - 1)).clamp(0.0, 1.0)
-              : null;
-
           _lastLayoutSignature = signature;
           _lastSize = size;
           _pages = _paginate(constraints, textScaler);
-          _resolvePageAfterPagination(preserveRatio: prevRatio);
+          _resolvePageAfterPagination();
         }
 
         final isCurl = widget.appearance.pageMode == ReaderPageMode.pageCurl;

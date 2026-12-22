@@ -29,6 +29,116 @@ jobs:
       - name: Create Android platform files
         run: flutter create . --platforms=android
 
+      - name: Configure stable app id and release signing
+        env:
+          KEYSTORE_B64: ${{ secrets.TRANSREADER_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.TRANSREADER_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.TRANSREADER_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.TRANSREADER_KEY_PASSWORD }}
+        run: |
+          set -e
+          if [ -f "android/app/build.gradle.kts" ]; then
+            export GRADLE_FILE="android/app/build.gradle.kts"
+          else
+            export GRADLE_FILE="android/app/build.gradle"
+          fi
+
+          if [ -n "$KEYSTORE_B64" ]; then
+            mkdir -p android/keystore
+            echo "$KEYSTORE_B64" | base64 -d > android/keystore/transreader.jks
+            cat > android/key.properties <<EOF
+          storeFile=../keystore/transreader.jks
+          storePassword=$KEYSTORE_PASSWORD
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASSWORD
+          EOF
+          else
+            echo "::warning::Секрет TRANSREADER_KEYSTORE_BASE64 не задан — APK будет подписан отладочным ключом, установка обновлением поверх старой версии невозможна."
+            rm -f android/key.properties
+          fi
+
+          python3 - <<'PY'
+          import os, re
+          path = os.environ['GRADLE_FILE']
+          s = open(path, encoding='utf-8').read()
+          APP_ID = 'com.example.transreader'
+
+          # Фиксированный applicationId/namespace, чтобы id приложения не зависел
+          # от имени папки репозитория и не менялся между сборками.
+          s = re.sub(r'(\bnamespace\s*=?\s*)"[^"]*"', r'\1"' + APP_ID + '"', s, count=1)
+          s = re.sub(r'(\bapplicationId\s*=?\s*)"[^"]*"', r'\1"' + APP_ID + '"', s, count=1)
+
+          if path.endswith('.kts'):
+              if 'keystorePropertiesFile' not in s:
+                  imports = (
+                      'import java.util.Properties\n'
+                      'import java.io.FileInputStream\n\n'
+                  )
+                  props = (
+                      'val keystorePropertiesFile = rootProject.file("key.properties")\n'
+                      'val keystoreProperties = Properties()\n'
+                      'if (keystorePropertiesFile.exists()) {\n'
+                      '    keystoreProperties.load(FileInputStream(keystorePropertiesFile))\n'
+                      '}\n\n'
+                  )
+                  # импорты — в самое начало (до plugins {}), объявления — после plugins {}
+                  s = imports + s
+                  if 'android {\n' in s:
+                      s = s.replace('android {\n', props + 'android {\n', 1)
+                  else:
+                      s = s.replace('android {', props + 'android {', 1)
+              if 'create("release")' not in s:
+                  signing_block = (
+                      '    signingConfigs {\n'
+                      '        if (keystorePropertiesFile.exists()) {\n'
+                      '            create("release") {\n'
+                      '                keyAlias = keystoreProperties["keyAlias"] as String\n'
+                      '                keyPassword = keystoreProperties["keyPassword"] as String\n'
+                      '                storeFile = file(keystoreProperties["storeFile"] as String)\n'
+                      '                storePassword = keystoreProperties["storePassword"] as String\n'
+                      '            }\n'
+                      '        }\n'
+                      '    }\n\n'
+                  )
+                  s = s.replace('    buildTypes {', signing_block + '    buildTypes {', 1)
+              s = re.sub(
+                  r'signingConfig\s*=\s*signingConfigs\.getByName\("debug"\)',
+                  'signingConfig = signingConfigs.getByName(if (keystorePropertiesFile.exists()) "release" else "debug")',
+                  s,
+              )
+          else:
+              if 'keystoreProperties' not in s:
+                  props = (
+                      'def keystoreProperties = new Properties()\n'
+                      'def keystorePropertiesFile = rootProject.file("key.properties")\n'
+                      'if (keystorePropertiesFile.exists()) {\n'
+                      '    keystoreProperties.load(new FileInputStream(keystorePropertiesFile))\n'
+                      '}\n\n'
+                  )
+                  s = s.replace('android {', props + 'android {', 1)
+              if 'signingConfigs {' not in s:
+                  signing_block = (
+                      '    signingConfigs {\n'
+                      '        release {\n'
+                      '            if (keystorePropertiesFile.exists()) {\n'
+                      '                keyAlias keystoreProperties["keyAlias"]\n'
+                      '                keyPassword keystoreProperties["keyPassword"]\n'
+                      '                storeFile file(keystoreProperties["storeFile"])\n'
+                      '                storePassword keystoreProperties["storePassword"]\n'
+                      '            }\n'
+                      '        }\n'
+                      '    }\n\n'
+                  )
+                  s = s.replace('    buildTypes {', signing_block + '    buildTypes {', 1)
+              s = re.sub(
+                  r'signingConfig\s*=?\s*signingConfigs\.(?:getByName\()?["\']?debug["\']?\)?',
+                  'signingConfig signingConfigs.release',
+                  s,
+              )
+          open(path, 'w', encoding='utf-8').write(s)
+          print('Patched', path)
+          PY
+
       - name: Configure Android NDK 27 and R8 rules
         run: |
           cat << 'EOF' > android/app/proguard-rules.pro
@@ -241,11 +351,17 @@ jobs:
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           if [ -f "$MANIFEST" ]; then
             sed -i 's/android:label="[^"]*"/android:label="TransReader"/g' "$MANIFEST"
+            if ! grep -q "usesCleartextTraffic" "$MANIFEST"; then
+              sed -i 's|<application|<application android:usesCleartextTraffic="true"|' "$MANIFEST"
+            fi
             if ! grep -q "android.permission.INTERNET" "$MANIFEST"; then
               sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' "$MANIFEST"
             fi
             if ! grep -q "EnableImpeller" "$MANIFEST"; then
               sed -i 's|</application>|    <meta-data android:name="io.flutter.embedding.android.EnableImpeller" android:value="false" />\n    </application>|' "$MANIFEST"
+            fi
+            if ! grep -q "android.intent.action.TTS_SERVICE" "$MANIFEST"; then
+              sed -i 's|<application|<queries>\n        <intent>\n            <action android:name="android.intent.action.TTS_SERVICE" />\n        </intent>\n    </queries>\n    <application|' "$MANIFEST"
             fi
           fi
 
@@ -265,7 +381,7 @@ jobs:
           fi
 
       - name: Build release APK
-        run: flutter build apk --release
+        run: flutter build apk --release --build-name=1.0.0 --build-number=${{ github.run_number }}
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4

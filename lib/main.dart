@@ -6,12 +6,18 @@ import 'package:flutter/services.dart';
 import 'db/book_database.dart';
 import 'models/book_models.dart';
 import 'models/reader_theme_settings.dart';
+import 'screens/comic_reader_screen.dart';
 import 'screens/reader_screen.dart';
 import 'screens/settings_screen.dart';
+import 'screens/stats_screen.dart';
 import 'services/book_parser.dart';
+import 'services/comic_parser.dart';
+import 'services/comic_translation_queue.dart';
 import 'services/settings_service.dart';
+import 'services/sync_service.dart';
 import 'services/translation_queue.dart';
 import 'services/translator_service.dart';
+import 'widgets/shared_library_tab.dart';
 
 class GlobalScreenOverlayController {
   static final GlobalScreenOverlayController instance =
@@ -126,6 +132,29 @@ class TransReaderApp extends StatelessWidget {
   }
 }
 
+enum _LibraryGroupMode { all, author, series }
+
+class _LibraryRow {
+  final bool isHeader;
+  final String title;
+  final String subtitle;
+  final int count;
+  final Book? book;
+
+  const _LibraryRow.header(
+    this.title,
+    this.count, {
+    this.subtitle = '',
+  })  : isHeader = true,
+        book = null;
+
+  const _LibraryRow.book(Book this.book)
+      : isHeader = false,
+        title = '',
+        subtitle = '',
+        count = 0;
+}
+
 class LibraryScreen extends StatefulWidget {
   const LibraryScreen({super.key});
 
@@ -144,10 +173,15 @@ class _LibraryScreenState extends State<LibraryScreen>
   List<Book> _books = [];
   List<DictionaryEntry> _dictionary = [];
   final TextEditingController _dictSearchController = TextEditingController();
+  final TextEditingController _librarySearchController =
+      TextEditingController();
+  _LibraryGroupMode _groupMode = _LibraryGroupMode.all;
+  int _todayReadingSeconds = 0;
 
   bool _loading = true;
   bool _importing = false;
   String? _importStatusText;
+  bool _autoSyncStarted = false;
 
   @override
   void initState() {
@@ -165,6 +199,9 @@ class _LibraryScreenState extends State<LibraryScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       GlobalScreenOverlayController.instance.syncFromSystemBrightness();
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      BookDatabase.instance.createAutoBackup(force: true);
     }
   }
 
@@ -172,6 +209,7 @@ class _LibraryScreenState extends State<LibraryScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _dictSearchController.dispose();
+    _librarySearchController.dispose();
     _queueController.stop();
     _queueController.dispose();
     super.dispose();
@@ -180,8 +218,11 @@ class _LibraryScreenState extends State<LibraryScreen>
   Future<void> _initAll() async {
     await GlobalScreenOverlayController.instance.syncFromSystemBrightness();
     final loadedSettings = await _settingsService.loadSettings();
+    final restoredFromBackup =
+        await BookDatabase.instance.restoreAutoBackupIfEmpty();
     final loadedBooks = await BookDatabase.instance.getBooks();
     final loadedDict = await BookDatabase.instance.getDictionaryEntries();
+    final todayStat = await BookDatabase.instance.getTodayReadingStat();
     if (!mounted) return;
     _translatorService.settings = loadedSettings;
     _queueController.updateSettings(loadedSettings);
@@ -189,8 +230,41 @@ class _LibraryScreenState extends State<LibraryScreen>
       _settings = loadedSettings;
       _books = loadedBooks;
       _dictionary = loadedDict;
+      _todayReadingSeconds = todayStat.seconds;
       _loading = false;
     });
+    if (restoredFromBackup) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            duration: Duration(seconds: 4),
+            content: Text(
+              'Библиотека и прогресс восстановлены из локальной резервной копии',
+            ),
+          ),
+        );
+      });
+    }
+    _maybeRunAutoSync();
+    ComicTranslationQueue.instance.init();
+  }
+
+  Future<void> _maybeRunAutoSync() async {
+    if (_autoSyncStarted) return;
+    _autoSyncStarted = true;
+    try {
+      final svc = SyncService.instance;
+      await svc.load();
+      if (!svc.isLoggedIn || !svc.autoSync) return;
+      final result = await svc.syncNow();
+      if (!mounted) return;
+      if (result.ok) {
+        await _reloadAll();
+      }
+    } catch (_) {
+      // Автосинхронизация не должна мешать запуску приложения.
+    }
   }
 
   Future<void> _reloadAll() async {
@@ -198,11 +272,196 @@ class _LibraryScreenState extends State<LibraryScreen>
     final loadedDict = await BookDatabase.instance.getDictionaryEntries(
       query: _dictSearchController.text,
     );
+    final todayStat = await BookDatabase.instance.getTodayReadingStat();
     if (!mounted) return;
     setState(() {
       _books = loadedBooks;
       _dictionary = loadedDict;
+      _todayReadingSeconds = todayStat.seconds;
     });
+  }
+
+  Future<void> _openStats() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => const StatsScreen()),
+    );
+    await _reloadAll();
+  }
+
+  Future<void> _publishBook(Book book) async {
+    final svc = SyncService.instance;
+    await svc.load();
+    if (!mounted) return;
+    if (!svc.isLoggedIn) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Войдите в аккаунт синхронизации в настройках, чтобы публиковать книги',
+          ),
+        ),
+      );
+      return;
+    }
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Опубликовать в общей библиотеке?'),
+        content: Text(
+          'Книга «${book.title}» станет доступна другим пользователям для '
+          'скачивания (оригинал и перевод). Выгружаются только эта книга и её '
+          'файлы — остальная библиотека никуда не уходит. Публикацию можно '
+          'убрать в любой момент на вкладке «Общая».',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Отмена'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Опубликовать'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    final statusNotifier = ValueNotifier<String>('Подготовка...');
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) {
+        return AlertDialog(
+          title: Text(
+            book.title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+          content: ValueListenableBuilder<String>(
+            valueListenable: statusNotifier,
+            builder: (_, status, __) {
+              return Row(
+                children: [
+                  const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Text(
+                      status,
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 13),
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        );
+      },
+    );
+    try {
+      await svc.publishBook(
+        book.id,
+        onStatus: (status) => statusNotifier.value = status,
+      );
+      if (!mounted) return;
+      Navigator.of(context, rootNavigator: true).pop();
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Книга опубликована в общей библиотеке'),
+        ),
+      );
+    } on SyncException catch (e) {
+      if (!mounted) return;
+      Navigator.of(context, rootNavigator: true).pop();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Не удалось опубликовать: ${e.message}')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      Navigator.of(context, rootNavigator: true).pop();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Ошибка публикации: $e')),
+      );
+    } finally {
+      statusNotifier.dispose();
+    }
+  }
+
+  Future<void> _editBookMetadata(Book book) async {
+    final titleCtrl = TextEditingController(text: book.title);
+    final authorCtrl = TextEditingController(text: book.author);
+    final seriesCtrl = TextEditingController(text: book.series);
+    final indexCtrl = TextEditingController(
+      text: book.seriesIndex > 0 ? '${book.seriesIndex}' : '',
+    );
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Сведения о книге'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: titleCtrl,
+                decoration: const InputDecoration(labelText: 'Название'),
+              ),
+              TextField(
+                controller: authorCtrl,
+                decoration: const InputDecoration(labelText: 'Автор'),
+              ),
+              TextField(
+                controller: seriesCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Цикл (серия)',
+                  hintText: 'Например: Ведьмак',
+                ),
+              ),
+              TextField(
+                controller: indexCtrl,
+                keyboardType: TextInputType.number,
+                inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                decoration: const InputDecoration(
+                  labelText: 'Номер в цикле',
+                  hintText: '1, 2, 3...',
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Отмена'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Сохранить'),
+          ),
+        ],
+      ),
+    );
+    if (saved == true) {
+      await BookDatabase.instance.updateBookMetadata(
+        bookId: book.id,
+        title: titleCtrl.text.trim().isEmpty
+            ? book.title
+            : titleCtrl.text.trim(),
+        author: authorCtrl.text.trim(),
+        series: seriesCtrl.text.trim(),
+        seriesIndex: int.tryParse(indexCtrl.text.trim()) ?? 0,
+      );
+      await _reloadAll();
+    }
+    titleCtrl.dispose();
+    authorCtrl.dispose();
+    seriesCtrl.dispose();
+    indexCtrl.dispose();
   }
 
   Future<void> _importBook() async {
@@ -215,14 +474,20 @@ class _LibraryScreenState extends State<LibraryScreen>
 
       final file = result.files.first;
       final lowerName = file.name.toLowerCase();
+      final isComic = lowerName.endsWith('.cbz') || lowerName.endsWith('.zip');
       if (!lowerName.endsWith('.txt') &&
           !lowerName.endsWith('.fb2') &&
           !lowerName.endsWith('.epub') &&
-          !lowerName.endsWith('.pdf')) {
+          !lowerName.endsWith('.pdf') &&
+          !isComic) {
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Выберите файл формата .pdf, .epub, .fb2 или .txt'),
+          SnackBar(
+            content: Text(
+              lowerName.endsWith('.cbr')
+                  ? 'Формат CBR не поддерживается — перепакуйте архив в CBZ или ZIP'
+                  : 'Выберите файл формата .pdf, .epub, .fb2, .txt, .cbz или .zip',
+            ),
           ),
         );
         return;
@@ -230,7 +495,8 @@ class _LibraryScreenState extends State<LibraryScreen>
 
       setState(() {
         _importing = true;
-        _importStatusText = 'Чтение файла...';
+        _importStatusText =
+            isComic ? 'Подготовка комикса...' : 'Чтение файла...';
       });
       final bytes = file.bytes ??
           (file.path != null ? await File(file.path!).readAsBytes() : null);
@@ -241,22 +507,46 @@ class _LibraryScreenState extends State<LibraryScreen>
 
       final bookId = DateTime.now().millisecondsSinceEpoch.toString();
 
-      final parsed = await BookParser.parse(
-        bytes: bytes,
-        bookId: bookId,
-        fileName: file.name,
-        onProgress: (status) {
-          if (mounted) {
-            setState(() => _importStatusText = status);
-          }
-        },
-      );
+      if (isComic) {
+        final parsedComic = await ComicParser.parseBytes(
+          bytes: bytes,
+          fileName: file.name,
+          bookId: bookId,
+          onProgress: (status) {
+            if (mounted) {
+              setState(() => _importStatusText = status);
+            }
+          },
+        );
+        await BookDatabase.instance.insertComicWithPages(
+          parsedComic.book,
+          parsedComic.chapters,
+          parsedComic.pages,
+        );
+      } else {
+        final parsed = await BookParser.parse(
+          bytes: bytes,
+          bookId: bookId,
+          fileName: file.name,
+          onProgress: (status) {
+            if (mounted) {
+              setState(() => _importStatusText = status);
+            }
+          },
+        );
 
-      await BookDatabase.instance.insertBookWithChapters(
-        parsed.book,
-        parsed.chapters,
-        parsed.paragraphs,
-      );
+        await BookDatabase.instance.insertBookWithChapters(
+          parsed.book,
+          parsed.chapters,
+          parsed.paragraphs,
+        );
+        // Сохраняем исходный файл для полного бэкапа на сервер.
+        await BookDatabase.instance.saveOriginalFile(
+          bookId,
+          file.name,
+          bytes,
+        );
+      }
       await _reloadAll();
     } catch (e) {
       if (!mounted) return;
@@ -291,25 +581,39 @@ class _LibraryScreenState extends State<LibraryScreen>
   Future<void> _openBook(Book book) async {
     final latestBook = await BookDatabase.instance.getBookById(book.id) ?? book;
     if (!mounted) return;
-    await Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => ReaderScreen(
-          book: latestBook,
-          queueController: _queueController,
-          translatorService: _translatorService,
-          settingsService: _settingsService,
-          initialSettings: _settings,
-          onSettingsChanged: (updated) {
-            if (mounted) setState(() => _settings = updated);
-          },
+    if (latestBook.isComic) {
+      await Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => ComicReaderScreen(
+            book: latestBook,
+            translatorService: _translatorService,
+            initialSettings: _settings,
+          ),
         ),
-      ),
-    );
+      );
+    } else {
+      await Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => ReaderScreen(
+            book: latestBook,
+            queueController: _queueController,
+            translatorService: _translatorService,
+            settingsService: _settingsService,
+            initialSettings: _settings,
+            onSettingsChanged: (updated) {
+              if (mounted) setState(() => _settings = updated);
+            },
+          ),
+        ),
+      );
+    }
     await _reloadAll();
   }
 
   void _downloadFullBook(Book book, {bool forceRetranslate = false}) {
-    final isOffline = _settings.engineMode == TranslationEngineMode.offlineLocal;
+    final isOffline =
+        _settings.engineMode == TranslationEngineMode.offlineLocal ||
+            _settings.engineMode == TranslationEngineMode.offlineNeural;
     if (!isOffline &&
         !_settings.hasAnyOnlineKey &&
         !_settings.fallbackToOfflineOnError) {
@@ -399,6 +703,39 @@ class _LibraryScreenState extends State<LibraryScreen>
     const double width = 64;
     const double height = 92;
 
+    if (book.coverPath.isNotEmpty) {
+      final coverFile = File(book.coverPath);
+      if (coverFile.existsSync()) {
+        return Container(
+          width: width,
+          height: height,
+          decoration: BoxDecoration(
+            color: const Color(0xFF1B1714),
+            borderRadius: BorderRadius.circular(10),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withOpacity(0.45),
+                blurRadius: 8,
+                offset: const Offset(2, 4),
+              ),
+            ],
+          ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(10),
+            child: Image.file(
+              coverFile,
+              width: width,
+              height: height,
+              fit: BoxFit.cover,
+              cacheWidth: 200,
+              errorBuilder: (_, __, ___) =>
+                  _buildStyledCoverPlaceholder(book, accent, width, height),
+            ),
+          ),
+        );
+      }
+    }
+
     if (book.coverBase64 != null && book.coverBase64!.isNotEmpty) {
       try {
         final bytes = base64Decode(book.coverBase64!);
@@ -469,7 +806,9 @@ class _LibraryScreenState extends State<LibraryScreen>
               Icon(
                 book.format.toUpperCase() == 'PDF'
                     ? Icons.picture_as_pdf
-                    : Icons.auto_stories,
+                    : (book.format.toUpperCase() == 'CBZ'
+                        ? Icons.photo_library_outlined
+                        : Icons.auto_stories),
                 size: 13,
                 color: accent,
               ),
@@ -513,7 +852,9 @@ class _LibraryScreenState extends State<LibraryScreen>
         title: Row(
           children: [
             Icon(
-              _tabIndex == 0 ? Icons.auto_stories : Icons.bookmark_border,
+              _tabIndex == 0
+                  ? Icons.auto_stories
+                  : (_tabIndex == 1 ? Icons.bookmark_border : Icons.public),
               color: accent,
               size: 22,
             ),
@@ -521,12 +862,19 @@ class _LibraryScreenState extends State<LibraryScreen>
             Text(
               _tabIndex == 0
                   ? 'TransReader'
-                  : 'Словарь (${_dictionary.length})',
+                  : (_tabIndex == 1
+                      ? 'Словарь (${_dictionary.length})'
+                      : 'Общая библиотека'),
               style: const TextStyle(fontWeight: FontWeight.w700),
             ),
           ],
         ),
         actions: [
+          IconButton(
+            icon: const Icon(Icons.insights_outlined),
+            tooltip: 'Статистика чтения',
+            onPressed: _openStats,
+          ),
           IconButton(
             icon: const Icon(Icons.settings),
             tooltip: 'Настройки переводчика',
@@ -571,6 +919,11 @@ class _LibraryScreenState extends State<LibraryScreen>
             icon: Icon(Icons.bookmarks_outlined),
             selectedIcon: Icon(Icons.bookmarks),
             label: 'Словарь',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.public_outlined),
+            selectedIcon: Icon(Icons.public),
+            label: 'Общая',
           ),
         ],
       ),
@@ -670,16 +1023,257 @@ class _LibraryScreenState extends State<LibraryScreen>
                     ],
                   ),
                 ),
+              AnimatedBuilder(
+                animation: ComicTranslationQueue.instance,
+                builder: (context, _) {
+                  final qs = ComicTranslationQueue.instance.state;
+                  if (!qs.isRunning) return const SizedBox.shrink();
+                  final progressText = qs.sessionTotal > 0
+                      ? 'Перевод комикса: ${qs.sessionDone}/${qs.sessionTotal}'
+                      : 'Перевод комикса';
+                  final pageText = qs.activePageNumber > 0
+                      ? ' • стр. ${qs.activePageNumber} из ${qs.totalPages}'
+                      : '';
+                  final stageText =
+                      qs.stage.isNotEmpty ? ' • ${qs.stage}' : '';
+                  return Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.only(left: 14, right: 4),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF2B241E),
+                      border: Border(
+                        bottom: BorderSide(color: accent.withOpacity(0.15)),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(Icons.translate, size: 16, color: accent),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            '$progressText$pageText$stageText',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: Color(0xFFF3ECE4),
+                            ),
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: () =>
+                              ComicTranslationQueue.instance.pause(),
+                          child: const Text('Стоп'),
+                        ),
+                      ],
+                    ),
+                  );
+                },
+              ),
               Expanded(
                 child: _loading
                     ? Center(child: CircularProgressIndicator(color: accent))
                     : _tabIndex == 0
                         ? _buildLibraryTab(accent, p)
-                        : _buildDictionaryTab(accent),
+                        : _tabIndex == 1
+                            ? _buildDictionaryTab(accent)
+                            : SharedLibraryTab(
+                                onImported: () async {
+                                  await _reloadAll();
+                                  if (mounted) {
+                                    setState(() => _tabIndex = 0);
+                                  }
+                                },
+                              ),
               ),
             ],
           );
         },
+      ),
+    );
+  }
+
+  List<_LibraryRow> _buildLibraryRows(List<Book> books) {
+    final rows = <_LibraryRow>[];
+    if (_groupMode == _LibraryGroupMode.all) {
+      for (final b in books) {
+        rows.add(_LibraryRow.book(b));
+      }
+      return rows;
+    }
+
+    final isAuthor = _groupMode == _LibraryGroupMode.author;
+    const noAuthor = 'Без автора';
+    const noSeries = 'Вне циклов';
+    final groups = <String, List<Book>>{};
+    for (final b in books) {
+      final key = isAuthor
+          ? (b.author.trim().isEmpty ? noAuthor : b.author.trim())
+          : (b.series.trim().isEmpty ? noSeries : b.series.trim());
+      groups.putIfAbsent(key, () => []).add(b);
+    }
+    final keys = groups.keys.toList()
+      ..sort((a, b) {
+        final aEmpty = isAuthor ? a == noAuthor : a == noSeries;
+        final bEmpty = isAuthor ? b == noAuthor : b == noSeries;
+        if (aEmpty != bEmpty) return aEmpty ? 1 : -1;
+        return a.toLowerCase().compareTo(b.toLowerCase());
+      });
+
+    for (final key in keys) {
+      final list = groups[key]!;
+      if (isAuthor) {
+        list.sort((a, b) {
+          final s = a.series
+              .trim()
+              .toLowerCase()
+              .compareTo(b.series.trim().toLowerCase());
+          if (s != 0) return s;
+          final i = a.seriesIndex.compareTo(b.seriesIndex);
+          if (i != 0) return i;
+          return a.title.toLowerCase().compareTo(b.title.toLowerCase());
+        });
+      } else {
+        list.sort((a, b) {
+          final i = a.seriesIndex.compareTo(b.seriesIndex);
+          if (i != 0) return i;
+          return a.title.toLowerCase().compareTo(b.title.toLowerCase());
+        });
+      }
+      String subtitle = '';
+      if (!isAuthor) {
+        final authors = <String>{};
+        for (final b in list) {
+          final a = b.author.trim();
+          if (a.isNotEmpty) authors.add(a);
+        }
+        subtitle = authors.join(', ');
+      }
+      rows.add(_LibraryRow.header(key, list.length, subtitle: subtitle));
+      for (final b in list) {
+        rows.add(_LibraryRow.book(b));
+      }
+    }
+    return rows;
+  }
+
+  String _formatTodayReading(int seconds) {
+    if (seconds <= 0) return '';
+    if (seconds < 60) return 'меньше минуты';
+    final m = seconds ~/ 60;
+    if (m < 60) return '$m мин';
+    final h = m ~/ 60;
+    final rest = m % 60;
+    return rest > 0 ? '$h ч $rest мин' : '$h ч';
+  }
+
+  Widget _buildLibraryHeader(Color accent, List<Book> visibleBooks) {
+    final total = _books.length;
+    final shown = visibleBooks.length;
+    final todayText = _formatTodayReading(_todayReadingSeconds);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          TextField(
+            controller: _librarySearchController,
+            onChanged: (_) => setState(() {}),
+            decoration: InputDecoration(
+              hintText: 'Поиск по названию, автору, циклу...',
+              prefixIcon: const Icon(Icons.search),
+              suffixIcon: _librarySearchController.text.isNotEmpty
+                  ? IconButton(
+                      icon: const Icon(Icons.clear),
+                      onPressed: () {
+                        _librarySearchController.clear();
+                        setState(() {});
+                      },
+                    )
+                  : null,
+              isDense: true,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      _groupChip('Все', _LibraryGroupMode.all, accent),
+                      const SizedBox(width: 6),
+                      _groupChip('Авторы', _LibraryGroupMode.author, accent),
+                      const SizedBox(width: 6),
+                      _groupChip('Циклы', _LibraryGroupMode.series, accent),
+                    ],
+                  ),
+                ),
+              ),
+              if (todayText.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(left: 8),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.schedule, size: 13, color: accent),
+                      const SizedBox(width: 4),
+                      Text(
+                        'Сегодня: $todayText',
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          color: Color(0xFFA89E93),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+          if (_librarySearchController.text.trim().isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                'Найдено: $shown из $total',
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  color: Color(0xFFA89E93),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _groupChip(String label, _LibraryGroupMode mode, Color accent) {
+    final selected = _groupMode == mode;
+    return InkWell(
+      borderRadius: BorderRadius.circular(20),
+      onTap: () => setState(() => _groupMode = mode),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        decoration: BoxDecoration(
+          color: selected
+              ? accent.withOpacity(0.2)
+              : const Color(0xFF241F1B),
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(
+            color: selected ? accent : Colors.white.withOpacity(0.1),
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+            color: selected ? accent : const Color(0xFFF3ECE4),
+          ),
+        ),
       ),
     );
   }
@@ -708,7 +1302,7 @@ class _LibraryScreenState extends State<LibraryScreen>
               ),
               const SizedBox(height: 6),
               const Text(
-                'Нажмите «Добавить книгу», чтобы открыть файл .pdf, .epub, .fb2 или .txt',
+                'Нажмите «Добавить книгу», чтобы открыть книгу (.pdf, .epub, .fb2, .txt) или комикс (.cbz, .zip)',
                 textAlign: TextAlign.center,
                 style: TextStyle(color: Color(0xFFA89E93)),
               ),
@@ -718,160 +1312,304 @@ class _LibraryScreenState extends State<LibraryScreen>
       );
     }
 
-    return ListView.builder(
-      padding: const EdgeInsets.fromLTRB(12, 12, 12, 92),
-      itemCount: _books.length,
-      itemBuilder: (context, index) {
-        final book = _books[index];
-        final isThisDownloading =
-            (p.isRunning || p.rateLimitWaitSeconds > 0) &&
-                p.activeBookId == book.id;
+    final query = _librarySearchController.text.trim().toLowerCase();
+    final filtered = query.isEmpty
+        ? _books
+        : _books.where((b) {
+            return b.title.toLowerCase().contains(query) ||
+                b.author.toLowerCase().contains(query) ||
+                b.series.toLowerCase().contains(query);
+          }).toList();
+    final rows = _buildLibraryRows(filtered);
 
-        final pct = (book.readingProgressPercent * 100).round().clamp(0, 100);
-        final delayMs = (index * 35).clamp(0, 280);
+    return Column(
+      children: [
+        _buildLibraryHeader(accent, filtered),
+        Expanded(
+          child: rows.isEmpty
+              ? Center(
+                  child: Text(
+                    'Ничего не найдено по запросу «${_librarySearchController.text.trim()}»',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(color: Color(0xFFA89E93)),
+                  ),
+                )
+              : ListView.builder(
+                  padding: const EdgeInsets.fromLTRB(12, 6, 12, 92),
+                  itemCount: rows.length,
+                  itemBuilder: (context, index) {
+                    final row = rows[index];
+                    if (row.isHeader) {
+                      return _buildGroupHeader(row, accent);
+                    }
+                    return _buildBookCard(row.book!, accent, p);
+                  },
+                ),
+        ),
+      ],
+    );
+  }
 
-        final cardBody = Card(
-          margin: const EdgeInsets.only(bottom: 10),
-          child: InkWell(
-            borderRadius: BorderRadius.circular(16),
-            onTap: () => _openBook(book),
-            child: Padding(
-              padding: const EdgeInsets.all(12),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.center,
-                children: [
-                  _buildBookCoverCard(book, accent),
-                  const SizedBox(width: 14),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          book.title,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontWeight: FontWeight.w700,
-                            fontSize: 15.5,
-                            color: Color(0xFFF3ECE4),
-                          ),
-                        ),
-                        if (book.author.isNotEmpty) ...[
-                          const SizedBox(height: 2),
-                          Text(
-                            book.author,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 12,
-                              color: Color(0xFFD98A3C),
-                            ),
-                          ),
-                        ],
-                        const SizedBox(height: 8),
-                        Text(
-                          isThisDownloading
-                              ? 'Переводится: гл. ${p.currentChapter} (${p.translatedParagraphsInChapter}/${p.totalParagraphsInChapter})'
-                              : '${book.format.toUpperCase()} • Гл. ${book.lastChapterIndex + 1}/${book.totalChapters} • $pct%',
-                          style: TextStyle(
-                            color: isThisDownloading
-                                ? accent
-                                : const Color(0xFFA89E93),
-                            fontSize: 12,
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(4),
-                          child: LinearProgressIndicator(
-                            value: book.readingProgressPercent,
-                            minHeight: 4,
-                            backgroundColor: Colors.white10,
-                            color: accent,
-                          ),
-                        ),
-                      ],
+  Widget _buildGroupHeader(_LibraryRow row, Color accent) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 12, 4, 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Container(
+            width: 3,
+            height: row.subtitle.isEmpty ? 18 : 30,
+            decoration: BoxDecoration(
+              color: accent,
+              borderRadius: BorderRadius.circular(2),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  row.title,
+                  style: const TextStyle(
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w700,
+                    color: Color(0xFFF3ECE4),
+                  ),
+                ),
+                if (row.subtitle.isNotEmpty)
+                  Text(
+                    row.subtitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      color: Color(0xFFA89E93),
                     ),
                   ),
-                  const SizedBox(width: 4),
-                  if (isThisDownloading)
-                    IconButton(
-                      tooltip: 'Остановить загрузку',
-                      icon: Icon(
-                        Icons.stop_circle_outlined,
-                        color: accent,
-                      ),
-                      onPressed: _queueController.stop,
-                    )
-                  else ...[
-                    IconButton(
-                      tooltip: 'Скачать / доперевести книгу',
-                      icon: Icon(
-                        Icons.cloud_download_outlined,
-                        color: accent,
-                      ),
-                      onPressed: () => _downloadFullBook(book),
-                    ),
-                    PopupMenuButton<String>(
-                      icon: const Icon(
-                        Icons.more_vert,
-                        color: Color(0xFFA89E93),
-                      ),
-                      onSelected: (value) {
-                        if (value == 'retranslate') {
-                          _confirmRetranslateFullBook(book);
-                        } else if (value == 'delete') {
-                          _deleteBook(book);
-                        }
-                      },
-                      itemBuilder: (_) => const [
-                        PopupMenuItem(
-                          value: 'retranslate',
-                          child: Row(
-                            children: [
-                              Icon(Icons.refresh, size: 18),
-                              SizedBox(width: 8),
-                              Text('Перевести заново'),
-                            ],
-                          ),
-                        ),
-                        PopupMenuItem(
-                          value: 'delete',
-                          child: Row(
-                            children: [
-                              Icon(Icons.delete_outline,
-                                  size: 18, color: Colors.redAccent),
-                              SizedBox(width: 8),
-                              Text('Удалить книгу'),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ],
+              ],
+            ),
+          ),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+            decoration: BoxDecoration(
+              color: accent.withOpacity(0.14),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Text(
+              '${row.count}',
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+                color: accent,
               ),
             ),
           ),
-        );
+        ],
+      ),
+    );
+  }
 
-        return TweenAnimationBuilder<double>(
-          key: ValueKey('book_anim_${book.id}'),
-          tween: Tween(begin: 0.0, end: 1.0),
-          duration: Duration(milliseconds: 240 + delayMs),
-          curve: Curves.easeOutCubic,
-          builder: (context, t, child) {
-            return Opacity(
-              opacity: t,
-              child: Transform.translate(
-                offset: Offset(0, 10 * (1 - t)),
-                child: child,
+  Widget _buildBookCard(Book book, Color accent, TranslationProgress p) {
+    final isThisDownloading =
+        (p.isRunning || p.rateLimitWaitSeconds > 0) &&
+            p.activeBookId == book.id;
+
+    final pct = (book.readingProgressPercent * 100).round().clamp(0, 100);
+
+    final cardBody = Card(
+      margin: const EdgeInsets.only(bottom: 10),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(16),
+        onTap: () => _openBook(book),
+        onLongPress: () => _editBookMetadata(book),
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              _buildBookCoverCard(book, accent),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      book.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 15.5,
+                        color: Color(0xFFF3ECE4),
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      book.author.isNotEmpty ? book.author : 'Автор не указан',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: book.author.isNotEmpty
+                            ? const Color(0xFFD98A3C)
+                            : const Color(0xFFA89E93),
+                      ),
+                    ),
+                    if (book.series.trim().isNotEmpty) ...[
+                      const SizedBox(height: 2),
+                      Row(
+                        children: [
+                          Icon(
+                            Icons.collections_bookmark_outlined,
+                            size: 12,
+                            color: accent.withOpacity(0.85),
+                          ),
+                          const SizedBox(width: 4),
+                          Expanded(
+                            child: Text(
+                              '${book.series.trim()}'
+                              '${book.seriesIndex > 0 ? ' • #${book.seriesIndex}' : ''}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: accent.withOpacity(0.9),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                    const SizedBox(height: 8),
+                    Text(
+                      isThisDownloading
+                          ? 'Переводится: гл. ${p.currentChapter} (${p.translatedParagraphsInChapter}/${p.totalParagraphsInChapter})'
+                          : book.isComic
+                              ? 'CBZ • Стр. ${(book.lastPageIndex + 1).clamp(1, book.totalPages > 0 ? book.totalPages : 1)}/${book.totalPages} • $pct%'
+                              : '${book.format.toUpperCase()} • Гл. ${book.lastChapterIndex + 1}/${book.totalChapters} • $pct%',
+                      style: TextStyle(
+                        color: isThisDownloading
+                            ? accent
+                            : const Color(0xFFA89E93),
+                        fontSize: 12,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(4),
+                      child: LinearProgressIndicator(
+                        value: book.readingProgressPercent,
+                        minHeight: 4,
+                        backgroundColor: Colors.white10,
+                        color: accent,
+                      ),
+                    ),
+                  ],
+                ),
               ),
-            );
-          },
-          child: cardBody,
+              const SizedBox(width: 4),
+              if (isThisDownloading)
+                IconButton(
+                  tooltip: 'Остановить загрузку',
+                  icon: Icon(
+                    Icons.stop_circle_outlined,
+                    color: accent,
+                  ),
+                  onPressed: _queueController.stop,
+                )
+              else ...[
+                if (!book.isComic)
+                  IconButton(
+                    tooltip: 'Скачать / доперевести книгу',
+                    icon: Icon(
+                      Icons.cloud_download_outlined,
+                      color: accent,
+                    ),
+                    onPressed: () => _downloadFullBook(book),
+                  ),
+                PopupMenuButton<String>(
+                  icon: const Icon(
+                    Icons.more_vert,
+                    color: Color(0xFFA89E93),
+                  ),
+                  onSelected: (value) {
+                    if (value == 'retranslate') {
+                      _confirmRetranslateFullBook(book);
+                    } else if (value == 'publish') {
+                      _publishBook(book);
+                    } else if (value == 'metadata') {
+                      _editBookMetadata(book);
+                    } else if (value == 'delete') {
+                      _deleteBook(book);
+                    }
+                  },
+                  itemBuilder: (_) => const [
+                    PopupMenuItem(
+                      value: 'publish',
+                      child: Row(
+                        children: [
+                          Icon(Icons.public, size: 18),
+                          SizedBox(width: 8),
+                          Text('В общую библиотеку'),
+                        ],
+                      ),
+                    ),
+                    PopupMenuItem(
+                      value: 'metadata',
+                      child: Row(
+                        children: [
+                          Icon(Icons.edit_outlined, size: 18),
+                          SizedBox(width: 8),
+                          Text('Сведения о книге'),
+                        ],
+                      ),
+                    ),
+                    PopupMenuItem(
+                      value: 'retranslate',
+                      child: Row(
+                        children: [
+                          Icon(Icons.refresh, size: 18),
+                          SizedBox(width: 8),
+                          Text('Перевести заново'),
+                        ],
+                      ),
+                    ),
+                    PopupMenuItem(
+                      value: 'delete',
+                      child: Row(
+                        children: [
+                          Icon(Icons.delete_outline,
+                              size: 18, color: Colors.redAccent),
+                          SizedBox(width: 8),
+                          Text('Удалить книгу'),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+
+    return TweenAnimationBuilder<double>(
+      key: ValueKey('book_anim_${book.id}'),
+      tween: Tween(begin: 0.0, end: 1.0),
+      duration: const Duration(milliseconds: 240),
+      curve: Curves.easeOutCubic,
+      builder: (context, t, child) {
+        return Opacity(
+          opacity: t,
+          child: Transform.translate(
+            offset: Offset(0, 8 * (1 - t)),
+            child: child,
+          ),
         );
       },
+      child: cardBody,
     );
   }
 
