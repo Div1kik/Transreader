@@ -522,47 +522,59 @@ class _LibraryScreenState extends State<LibraryScreen>
           });
         }
         try {
-          final bytes = file.bytes ??
-              (file.path != null
-                  ? await File(file.path!).readAsBytes()
-                  : null);
-          if (bytes == null) {
-            throw Exception('Не удалось прочитать файл');
-          }
           // Микросекунды + индекс, чтобы id не совпал при быстром импорте подряд.
           final bookId =
               '${DateTime.now().microsecondsSinceEpoch}${i % 100}';
+          void report(String status) {
+            if (!mounted) return;
+            setState(() {
+              _importStatusText =
+                  prefix == null ? status : '$prefix\n$status';
+            });
+          }
 
           if (isComic) {
-            final parsedComic = await ComicParser.parseBytes(
-              bytes: bytes,
-              fileName: file.name,
-              bookId: bookId,
-              onProgress: (status) {
-                if (!mounted) return;
-                setState(() {
-                  _importStatusText =
-                      prefix == null ? status : '$prefix\n$status';
-                });
-              },
-            );
+            final path = file.path;
+            final ParsedComicBundle parsedComic;
+            if (path != null && path.isNotEmpty) {
+              // Большие тома читаем прямо с диска постранично — без
+              // загрузки всего архива в память (иначе OOM на сотнях страниц).
+              parsedComic = await ComicParser.parseFile(
+                path: path,
+                fileName: file.name,
+                bookId: bookId,
+                onProgress: report,
+              );
+            } else {
+              final bytes = file.bytes;
+              if (bytes == null) {
+                throw Exception('Не удалось прочитать файл');
+              }
+              parsedComic = await ComicParser.parseBytes(
+                bytes: bytes,
+                fileName: file.name,
+                bookId: bookId,
+                onProgress: report,
+              );
+            }
             await BookDatabase.instance.insertComicWithPages(
               parsedComic.book,
               parsedComic.chapters,
               parsedComic.pages,
             );
           } else {
+            final bytes = file.bytes ??
+                (file.path != null
+                    ? await File(file.path!).readAsBytes()
+                    : null);
+            if (bytes == null) {
+              throw Exception('Не удалось прочитать файл');
+            }
             final parsed = await BookParser.parse(
               bytes: bytes,
               bookId: bookId,
               fileName: file.name,
-              onProgress: (status) {
-                if (!mounted) return;
-                setState(() {
-                  _importStatusText =
-                      prefix == null ? status : '$prefix\n$status';
-                });
-              },
+              onProgress: report,
             );
             await BookDatabase.instance.insertBookWithChapters(
               parsed.book,

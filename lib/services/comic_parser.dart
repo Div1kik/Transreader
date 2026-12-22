@@ -2,7 +2,7 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
-import 'package:archive/archive.dart';
+import 'package:koni_archive/io.dart' as koni_io;
 import 'package:koni_archive/koni_archive.dart' as koni;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -51,11 +51,6 @@ class ComicParser {
         lower.endsWith('.zip') ||
         lower.endsWith('.cbr') ||
         lower.endsWith('.rar');
-  }
-
-  static bool _isRarFileName(String fileName) {
-    final lower = fileName.toLowerCase();
-    return lower.endsWith('.cbr') || lower.endsWith('.rar');
   }
 
   static bool _isImagePath(String path) {
@@ -115,40 +110,48 @@ class ComicParser {
     }
   }
 
+  /// Импорт из файла на диске. Архив читается по мере распаковки
+  /// (случайный доступ к файлу, страницы извлекаются по одной), поэтому
+  /// большие тома не загружаются в память целиком.
+  static Future<ParsedComicBundle> parseFile({
+    required String path,
+    required String fileName,
+    required String bookId,
+    void Function(String status)? onProgress,
+  }) {
+    return _parseWithOpener(
+      open: () => koni_io.openArchiveFile(path),
+      fileName: fileName,
+      bookId: bookId,
+      onProgress: onProgress,
+    );
+  }
+
   static Future<ParsedComicBundle> parseBytes({
     required Uint8List bytes,
     required String fileName,
     required String bookId,
     void Function(String status)? onProgress,
+  }) {
+    return _parseWithOpener(
+      open: () => koni.Archive.openBytes(bytes),
+      fileName: fileName,
+      bookId: bookId,
+      onProgress: onProgress,
+    );
+  }
+
+  static Future<ParsedComicBundle> _parseWithOpener({
+    required Future<koni.Archive> Function() open,
+    required String fileName,
+    required String bookId,
+    void Function(String status)? onProgress,
   }) async {
     onProgress?.call('Открываем архив...');
-    final isRar = _isRarFileName(fileName);
-    final List<_ComicEntry> imageEntries;
-    koni.Archive? rarArchive;
+    final koni.Archive archive;
     try {
-      if (isRar) {
-        // CBR/RAR (RAR4 и RAR5) читаем чистым Dart-декодером koni_rar.
-        // Формат определяется по сигнатуре (builtInFormats содержит RAR).
-        final archive = await koni.Archive.openBytes(bytes);
-        rarArchive = archive;
-        imageEntries = [
-          for (final f in archive.files)
-            if (f.isFile && _isImagePath(f.path) && !_isJunkEntry(f.path))
-              _ComicEntry(f.path, () => archive.readBytes(f)),
-        ];
-      } else {
-        final archive = ZipDecoder().decodeBytes(bytes);
-        imageEntries = [
-          for (final f in archive.files)
-            if (f.isFile && _isImagePath(f.name) && !_isJunkEntry(f.name))
-              _ComicEntry(f.name, () async {
-                final content = f.content as List<int>;
-                return content is Uint8List
-                    ? content
-                    : Uint8List.fromList(content);
-              }),
-        ];
-      }
+      // Формат (ZIP/CBZ, RAR/CBR, RAR4/RAR5) определяется по сигнатуре.
+      archive = await open();
     } catch (_) {
       throw Exception(
         'Не удалось открыть архив. Поддерживаются CBZ, ZIP и CBR (RAR) с изображениями.',
@@ -156,6 +159,14 @@ class ComicParser {
     }
 
     try {
+      final isRar = archive.format.name == 'rar';
+      // Страницы декодируются лениво, по одной при чтении.
+      final imageEntries = [
+        for (final f in archive.files)
+          if (f.isFile && _isImagePath(f.path) && !_isJunkEntry(f.path))
+            _ComicEntry(f.path, () => archive.readBytes(f)),
+      ];
+
       if (imageEntries.isEmpty) {
         throw Exception(
           'В архиве не найдено изображений (JPG, PNG, WEBP). Проверьте содержимое CBZ/CBR.',
@@ -271,7 +282,7 @@ class ComicParser {
       onProgress?.call('Готово: ${pages.length} страниц');
       return ParsedComicBundle(book: book, chapters: chapters, pages: pages);
     } finally {
-      await rarArchive?.close();
+      await archive.close();
     }
   }
 }
