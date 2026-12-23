@@ -74,8 +74,9 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   bool _autoErrorShown = false;
   int? _queueStreamPage;
   bool _queueWasActiveForBook = false;
-  ComicTextRegion? _enlargedRegion;
-  Rect? _enlargedOrigin;
+  final TransformationController _verticalZoomController =
+      TransformationController();
+  bool _verticalZoomed = false;
 
   ComicTranslationQueue get _queue => ComicTranslationQueue.instance;
   ComicQueueState get _queueState => _queue.state;
@@ -97,6 +98,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     _galleryController = PageController();
     _queue.addListener(_onQueueChanged);
     _queue.addPageListener(_onQueuePageDone);
+    _verticalZoomController.addListener(_onVerticalZoomChanged);
     _init();
   }
 
@@ -111,6 +113,8 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     _saveProgressNow();
     BookDatabase.instance.createAutoBackup(force: true);
     _galleryController?.dispose();
+    _verticalZoomController.removeListener(_onVerticalZoomChanged);
+    _verticalZoomController.dispose();
     _verticalController.dispose();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     super.dispose();
@@ -756,21 +760,6 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
             Positioned(left: 0, right: 0, bottom: 0, child: _buildBottomBar()),
           if (_batchRunning) _buildBatchOverlay(),
           if (_loadingPageTranslating) _buildTranslatingOverlay(),
-          if (_enlargedRegion != null)
-            Positioned.fill(
-              child: _EnlargedBubbleOverlay(
-                key: ValueKey(_enlargedRegion),
-                region: _enlargedRegion!,
-                originRect: _enlargedOrigin ?? Rect.zero,
-                onClosed: () {
-                  if (!mounted) return;
-                  setState(() {
-                    _enlargedRegion = null;
-                    _enlargedOrigin = null;
-                  });
-                },
-              ),
-            ),
         ],
       ),
     );
@@ -864,7 +853,9 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
       pageController: _galleryController,
       backgroundDecoration: const BoxDecoration(color: _bg),
       reverse: _rtl,
-      scrollPhysics: const PageScrollPhysics(),
+      scrollPhysics: _isZoomed
+          ? const NeverScrollableScrollPhysics()
+          : const PageScrollPhysics(),
       scaleStateChangedCallback: (state) {
         final zoomed = state != PhotoViewScaleState.initial;
         if (zoomed != _isZoomed) {
@@ -889,11 +880,6 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
           maxScale: PhotoViewComputedScale.covered * 4.0,
           onTapUp: (ctx, details, value) {
             if (_isZoomed) return;
-            final region = _translatedRegionAt(details.globalPosition);
-            if (region != null) {
-              _openEnlargedRegion(region);
-              return;
-            }
             _handleTap(details.localPosition, constraints.maxWidth);
           },
         );
@@ -913,8 +899,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
                 aspects: aspects,
                 count: spreads.length,
                 background: _bg,
-                contentBuilder: (i) =>
-                    _buildSpreadContent(spreads[i], registerKeys: false),
+                contentBuilder: (i) => _buildSpreadContent(spreads[i]),
               ),
             ),
           ),
@@ -922,10 +907,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     );
   }
 
-  Widget _buildSpreadContent(
-    List<ComicPage> pages, {
-    bool registerKeys = true,
-  }) {
+  Widget _buildSpreadContent(List<ComicPage> pages) {
     final totalAspect = pages.fold<double>(
       0,
       (acc, p) => acc + _aspectOf(p),
@@ -956,12 +938,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     for (final page in ordered)
-                      Expanded(
-                        child: _buildPageCanvas(
-                          page,
-                          registerKeys: registerKeys,
-                        ),
-                      ),
+                      Expanded(child: _buildPageCanvas(page)),
                   ],
                 ),
                 if (ordered.length == 2)
@@ -989,120 +966,129 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     );
   }
 
+  void _onVerticalZoomChanged() {
+    final zoomed =
+        _verticalZoomController.value.getMaxScaleOnAxis() > 1.02;
+    if (zoomed != _verticalZoomed && mounted) {
+      setState(() => _verticalZoomed = zoomed);
+    }
+  }
+
+  void _resetVerticalZoom() {
+    _verticalZoomController.value = Matrix4.identity();
+  }
+
   Widget _buildVerticalReader(BoxConstraints constraints) {
     final width = constraints.maxWidth;
-    return GestureDetector(
-      behavior: HitTestBehavior.translucent,
-      onTapUp: (details) {
-        final region = _translatedRegionAt(details.globalPosition);
-        if (region != null) {
-          _openEnlargedRegion(region);
-          return;
-        }
-        final dx = details.localPosition.dx;
-        if (dx < width * 0.22) {
-          if (_rtl) {
-            _goNext();
-          } else {
-            _goPrev();
-          }
-        } else if (dx > width * 0.78) {
-          if (_rtl) {
-            _goPrev();
-          } else {
-            _goNext();
-          }
-        } else {
-          _toggleControls();
-        }
-      },
-      child: NotificationListener<ScrollNotification>(
-        onNotification: (notification) {
-          if (notification is ScrollUpdateNotification ||
-              notification is ScrollEndNotification) {
-            final pixels = notification.metrics.pixels;
-            final probe = pixels + constraints.maxHeight * 0.35;
-            double acc = 0;
-            int pageIdx = 0;
-            for (int i = 0; i < _pages.length; i++) {
-              acc += _verticalHeightForPage(i, width);
-              if (probe < acc) {
-                pageIdx = i;
-                break;
+    return Stack(
+      children: [
+        GestureDetector(
+          behavior: HitTestBehavior.translucent,
+          onTapUp: (details) {
+            if (_verticalZoomed) return;
+            final dx = details.localPosition.dx;
+            if (dx < width * 0.22) {
+              if (_rtl) {
+                _goNext();
+              } else {
+                _goPrev();
               }
-              pageIdx = i;
+            } else if (dx > width * 0.78) {
+              if (_rtl) {
+                _goPrev();
+              } else {
+                _goNext();
+              }
+            } else {
+              _toggleControls();
             }
-            if (pageIdx != _currentPageIndex) {
-              _setCurrentPage(pageIdx);
-            }
-          }
-          return false;
-        },
-        child: ListView.builder(
-          controller: _verticalController,
-          padding: EdgeInsets.zero,
-          itemCount: _pages.length,
-          itemBuilder: (context, index) {
-            final page = _pages[index];
-            return SizedBox(
-              width: width,
-              height: _verticalHeightForPage(index, width),
-              child: _buildPageCanvas(page),
-            );
           },
+          child: NotificationListener<ScrollNotification>(
+            onNotification: (notification) {
+              if (notification is ScrollUpdateNotification ||
+                  notification is ScrollEndNotification) {
+                final pixels = notification.metrics.pixels;
+                final probe = pixels + constraints.maxHeight * 0.35;
+                double acc = 0;
+                int pageIdx = 0;
+                for (int i = 0; i < _pages.length; i++) {
+                  acc += _verticalHeightForPage(i, width);
+                  if (probe < acc) {
+                    pageIdx = i;
+                    break;
+                  }
+                  pageIdx = i;
+                }
+                if (pageIdx != _currentPageIndex) {
+                  _setCurrentPage(pageIdx);
+                }
+              }
+              return false;
+            },
+            child: InteractiveViewer(
+              transformationController: _verticalZoomController,
+              minScale: 1.0,
+              maxScale: 4.0,
+              panEnabled: _verticalZoomed,
+              scaleEnabled: true,
+              child: ListView.builder(
+                controller: _verticalController,
+                physics: _verticalZoomed
+                    ? const NeverScrollableScrollPhysics()
+                    : null,
+                padding: EdgeInsets.zero,
+                itemCount: _pages.length,
+                itemBuilder: (context, index) {
+                  final page = _pages[index];
+                  return SizedBox(
+                    width: width,
+                    height: _verticalHeightForPage(index, width),
+                    child: _buildPageCanvas(page),
+                  );
+                },
+              ),
+            ),
+          ),
         ),
-      ),
+        if (_verticalZoomed)
+          Positioned(
+            top: 72,
+            right: 12,
+            child: Material(
+              color: Colors.black.withOpacity(0.65),
+              borderRadius: BorderRadius.circular(20),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(20),
+                onTap: _resetVerticalZoom,
+                child: const Padding(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 7,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.zoom_out_map, size: 16, color: _text),
+                      SizedBox(width: 6),
+                      Text(
+                        'Сбросить зум',
+                        style: TextStyle(fontSize: 12, color: _text),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 
-  Widget _buildPageCanvas(ComicPage page, {bool registerKeys = true}) {
+  Widget _buildPageCanvas(ComicPage page) {
     return _ComicPageCanvas(
       page: page,
       showTranslation: _translationVisible,
-      registerKeys: registerKeys,
     );
-  }
-
-  /// Ищет переведённое облачко под глобальной точкой тапа, используя
-  /// реальные экранные прямоугольники отрисованных пузырей (GlobalObjectKey).
-  ComicTextRegion? _translatedRegionAt(Offset globalPosition) {
-    if (!_translationVisible) return null;
-    for (final page in _pages) {
-      for (final region in page.regions.reversed) {
-        if (!region.hasTranslation) continue;
-        final ctx = GlobalObjectKey(region).currentContext;
-        if (ctx == null) continue;
-        final box = ctx.findRenderObject();
-        if (box is RenderBox && box.hasSize && box.attached) {
-          final rect = box.localToGlobal(Offset.zero) & box.size;
-          if (rect.inflate(8).contains(globalPosition)) return region;
-        }
-      }
-    }
-    return null;
-  }
-
-  /// Тап по переведённому «облачку» — оно «вылетает» из своего места
-  /// и увеличивается до читаемой карточки по центру экрана.
-  void _openEnlargedRegion(ComicTextRegion region) {
-    if (!region.hasTranslation) return;
-    Rect origin;
-    final box =
-        GlobalObjectKey(region).currentContext?.findRenderObject();
-    if (box is RenderBox && box.hasSize && box.attached) {
-      origin = box.localToGlobal(Offset.zero) & box.size;
-    } else {
-      final size = MediaQuery.of(context).size;
-      origin = Rect.fromCenter(
-        center: size.center(Offset.zero),
-        width: 120,
-        height: 80,
-      );
-    }
-    setState(() {
-      _enlargedRegion = region;
-      _enlargedOrigin = origin;
-    });
   }
 
   // ---------------------------------------------------------------------------
@@ -2177,12 +2163,10 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
 class _ComicPageCanvas extends StatelessWidget {
   final ComicPage page;
   final bool showTranslation;
-  final bool registerKeys;
 
   const _ComicPageCanvas({
     required this.page,
     required this.showTranslation,
-    this.registerKeys = true,
   });
 
   @override
@@ -2216,8 +2200,7 @@ class _ComicPageCanvas extends StatelessWidget {
                 ),
               ),
               if (showTranslation)
-                for (final region in regions)
-                  _buildRegionOverlay(region, w, h, registerKeys),
+                for (final region in regions) _buildRegionOverlay(region, w, h),
             ],
           );
         },
@@ -2229,7 +2212,6 @@ class _ComicPageCanvas extends StatelessWidget {
     ComicTextRegion region,
     double w,
     double h,
-    bool registerKeys,
   ) {
     if (!region.hasTranslation) return const SizedBox.shrink();
     final left = region.left.clamp(0.0, 1.0) * w;
@@ -2248,7 +2230,6 @@ class _ComicPageCanvas extends StatelessWidget {
       height: height,
       child: IgnorePointer(
         child: Container(
-          key: registerKeys ? GlobalObjectKey(region) : null,
           padding: EdgeInsets.symmetric(
             horizontal: width * 0.045,
             vertical: height * 0.04,
@@ -2448,230 +2429,6 @@ class _PageTurnOverlay extends StatelessWidget {
           },
         );
       },
-    );
-  }
-}
-
-/// Увеличенное «облачко»: вылетает из места нажатого пузыря и плавно
-/// занимает центр экрана. Тап мимо карточки — закрыть.
-class _EnlargedBubbleOverlay extends StatefulWidget {
-  final ComicTextRegion region;
-  final Rect originRect;
-  final VoidCallback onClosed;
-
-  const _EnlargedBubbleOverlay({
-    super.key,
-    required this.region,
-    required this.originRect,
-    required this.onClosed,
-  });
-
-  @override
-  State<_EnlargedBubbleOverlay> createState() =>
-      _EnlargedBubbleOverlayState();
-}
-
-class _EnlargedBubbleOverlayState extends State<_EnlargedBubbleOverlay>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _controller;
-  bool _showOriginal = false;
-  bool _closing = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _controller = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 260),
-    )..forward();
-  }
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  void _close() {
-    if (_closing) return;
-    _closing = true;
-    _controller.reverse().whenComplete(() {
-      if (mounted) widget.onClosed();
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final region = widget.region;
-    final bg = Color(region.bgColor);
-    final fg = Color(region.textColor);
-    final text = _showOriginal ? region.sourceText : region.translatedText;
-    final len = text.length;
-    final fontSize = len > 420 ? 18.0 : (len > 220 ? 20.0 : 23.0);
-    final canToggle = region.sourceText.trim().isNotEmpty &&
-        region.sourceText.trim() != region.translatedText.trim();
-    final size = MediaQuery.of(context).size;
-    final cardMaxW = math.min(size.width * 0.9, 520.0);
-
-    return Material(
-      type: MaterialType.transparency,
-      child: Stack(
-        children: [
-          Positioned.fill(
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: _close,
-              child: AnimatedBuilder(
-                animation: _controller,
-                builder: (context, _) => ColoredBox(
-                  color: Colors.black.withOpacity(
-                    0.72 * Curves.easeOut.transform(_controller.value),
-                  ),
-                ),
-              ),
-            ),
-          ),
-          Positioned.fill(
-            child: AnimatedBuilder(
-              animation: _controller,
-              builder: (context, child) {
-                final t = Curves.easeOutCubic.transform(_controller.value);
-                final origin = widget.originRect;
-                final grow = (origin.width / cardMaxW).clamp(0.12, 0.9);
-                final scale = grow + (1 - grow) * t;
-                final dx = (origin.center.dx - size.width / 2) * (1 - t);
-                final dy = (origin.center.dy - size.height / 2) * (1 - t);
-                return Opacity(
-                  opacity: (0.35 + 0.65 * t).clamp(0.0, 1.0),
-                  child: Transform.translate(
-                    offset: Offset(dx, dy),
-                    child: Transform.scale(scale: scale, child: child),
-                  ),
-                );
-              },
-              child: Center(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 20,
-                    vertical: 40,
-                  ),
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTap: () {},
-                    child: ConstrainedBox(
-                      constraints: BoxConstraints(
-                        maxWidth: cardMaxW,
-                        maxHeight: size.height * 0.72,
-                      ),
-                      child: Container(
-                        padding: const EdgeInsets.fromLTRB(22, 22, 22, 16),
-                        decoration: BoxDecoration(
-                          color: bg,
-                          borderRadius: BorderRadius.circular(20),
-                          border: Border.all(
-                            color: fg.withOpacity(0.12),
-                            width: 1.5,
-                          ),
-                          boxShadow: [
-                            BoxShadow(
-                              color: Colors.black.withOpacity(0.55),
-                              blurRadius: 32,
-                              offset: const Offset(0, 14),
-                            ),
-                          ],
-                        ),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Flexible(
-                              child: SingleChildScrollView(
-                                child: Text(
-                                  text,
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(
-                                    color: fg,
-                                    fontSize: fontSize,
-                                    fontWeight: FontWeight.w600,
-                                    height: 1.28,
-                                  ),
-                                ),
-                              ),
-                            ),
-                            if (canToggle) ...[
-                              const SizedBox(height: 14),
-                              Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  _BubbleToggleChip(
-                                    label: 'Перевод',
-                                    selected: !_showOriginal,
-                                    color: fg,
-                                    onTap: () => setState(
-                                      () => _showOriginal = false,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  _BubbleToggleChip(
-                                    label: 'Оригинал',
-                                    selected: _showOriginal,
-                                    color: fg,
-                                    onTap: () => setState(
-                                      () => _showOriginal = true,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ],
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _BubbleToggleChip extends StatelessWidget {
-  final String label;
-  final bool selected;
-  final Color color;
-  final VoidCallback onTap;
-
-  const _BubbleToggleChip({
-    required this.label,
-    required this.selected,
-    required this.color,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: onTap,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 160),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-        decoration: BoxDecoration(
-          color: selected ? color.withOpacity(0.16) : Colors.transparent,
-          borderRadius: BorderRadius.circular(999),
-          border: Border.all(color: color.withOpacity(selected ? 0.55 : 0.2)),
-        ),
-        child: Text(
-          label,
-          style: TextStyle(
-            color: color.withOpacity(selected ? 1.0 : 0.65),
-            fontSize: 12.5,
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-      ),
     );
   }
 }
