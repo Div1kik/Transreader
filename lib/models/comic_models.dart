@@ -171,7 +171,7 @@ class ComicQueueJob {
       error: (map['error'] as String?) ?? '',
       attempts: (map['attempts'] as int?) ?? 0,
       targetLanguage: (map['targetLanguage'] as String?) ?? 'Russian',
-      ocrScript: (map['ocrScript'] as String?) ?? 'Латиница (EN, RU, EU)',
+      ocrScript: (map['ocrScript'] as String?) ?? 'Латиница (EN, EU)',
       label: (map['label'] as String?) ?? '',
       createdAt: (map['createdAt'] as int?) ?? 0,
       updatedAt: (map['updatedAt'] as int?) ?? 0,

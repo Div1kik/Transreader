@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
-import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../db/book_database.dart';
@@ -307,14 +306,13 @@ class ComicTranslationQueue extends ChangeNotifier {
         );
 
         try {
-          final script =
-              ComicPageTranslator.scriptLabels[job.ocrScript] ??
-                  TextRecognitionScript.latin;
+          final script = ComicPageTranslator.resolveScript(job.ocrScript);
           final regions = await ComicPageTranslator.instance.processPage(
             page: page,
             translator: translator,
             targetLanguage: job.targetLanguage,
             script: script,
+            scriptLabel: job.ocrScript,
             onStatus: (status) {
               if (_activeJobId != job.id) return;
               _setState(_state.copyWith(stage: status));

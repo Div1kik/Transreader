@@ -182,19 +182,49 @@ class OfflineTranslatorService {
     }
   }
 
+  /// Определяет исходный язык по письменности текста (для офлайн-движка).
+  TranslateLanguage detectSourceLanguage(String text) {
+    var jp = 0;
+    var kr = 0;
+    var cjk = 0;
+    var cyr = 0;
+    var lat = 0;
+    for (final rune in text.runes) {
+      if (rune >= 0x3040 && rune <= 0x30FF) {
+        jp++;
+      } else if (rune >= 0xAC00 && rune <= 0xD7AF) {
+        kr++;
+      } else if (rune >= 0x4E00 && rune <= 0x9FFF) {
+        cjk++;
+      } else if (rune >= 0x0400 && rune <= 0x04FF) {
+        cyr++;
+      } else if ((rune >= 0x41 && rune <= 0x5A) ||
+          (rune >= 0x61 && rune <= 0x7A)) {
+        lat++;
+      }
+    }
+    if (jp > 0) return TranslateLanguage.japanese;
+    if (kr > 0) return TranslateLanguage.korean;
+    if (cjk > 0) return TranslateLanguage.chinese;
+    if (cyr > 0 && cyr >= lat) return TranslateLanguage.russian;
+    return TranslateLanguage.english;
+  }
+
   Future<String> translateText(
     String text, {
-    TranslateLanguage source = TranslateLanguage.english,
+    TranslateLanguage? source,
     String targetLanguage = 'Russian',
   }) async {
     final trimmed = text.trim();
     if (trimmed.isEmpty) return '';
 
     final target = _mapTargetLang(targetLanguage);
-    await downloadLanguagePair(source: source, targetLanguage: targetLanguage);
+    final src = source ?? detectSourceLanguage(trimmed);
+    if (src == target) return trimmed;
+    await downloadLanguagePair(source: src, targetLanguage: targetLanguage);
 
     final translator = OnDeviceTranslator(
-      sourceLanguage: source,
+      sourceLanguage: src,
       targetLanguage: target,
     );
     try {

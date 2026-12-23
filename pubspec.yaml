@@ -30,6 +30,7 @@ dependencies:
   onnxruntime: ^1.4.1
   ffi: ^2.1.0
   koni_archive: ^0.9.0
+  tesseract_ocr: ^0.6.0
 
 dev_dependencies:
   flutter_test:

@@ -5,6 +5,7 @@ import 'dart:ui' as ui;
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 
 import '../models/comic_models.dart';
+import 'tesseract_ocr_service.dart';
 import 'translator_service.dart';
 
 /// Распознаёт текст на странице комикса (ML Kit OCR) и переводит его
@@ -21,22 +22,32 @@ class ComicPageTranslator {
     'Devanagiri': TextRecognitionScript.devanagiri,
   };
 
+  /// Специальный режим OCR: Tesseract с русской моделью (ML Kit не умеет
+  /// кириллицу). Модель скачивается по требованию.
+  static const String tesseractRussianLabel = 'Русский (Tesseract OCR)';
+
+  static List<String> get ocrOptions => [
+        ...scriptLabels.keys,
+        tesseractRussianLabel,
+      ];
+
+  static TextRecognitionScript resolveScript(String label) =>
+      scriptLabels[label] ?? TextRecognitionScript.latin;
+
+  static bool isTesseractLabel(String? label) =>
+      label == tesseractRussianLabel;
+
   Future<List<ComicTextRegion>> processPage({
     required ComicPage page,
     required TranslatorService translator,
     required String targetLanguage,
     TextRecognitionScript script = TextRecognitionScript.latin,
+    String? scriptLabel,
     void Function(String status)? onStatus,
   }) async {
     if (page.imagePath.isEmpty || !File(page.imagePath).existsSync()) {
       throw Exception('Файл страницы не найден на устройстве');
     }
-
-    onStatus?.call('Распознаём текст на странице...');
-    final recognizer = TextRecognizer(script: script);
-    final recognized = await recognizer.processImage(
-      InputImage.fromFilePath(page.imagePath),
-    );
 
     int imgW = page.width;
     int imgH = page.height;
@@ -57,24 +68,57 @@ class ComicPageTranslator {
       double bottom,
       String text,
     })>[];
-    for (final block in recognized.blocks) {
-      final text = block.text.replaceAll(RegExp(r'\s+'), ' ').trim();
-      if (text.length < 2) continue;
-      // Отсеиваем «мусор» OCR (например, кириллицу, прочитанную латинской
-      // моделью): такие блоки только портили бы страницу квадратами.
-      if (!_looksLikeRealText(text)) continue;
-      final rect = block.boundingBox;
-      if (rect.width <= 0 || rect.height <= 0) continue;
-      if (imgW <= 0 || imgH <= 0) continue;
-      // Делаем прямоугольник чуть больше, чтобы перекрыть исходные буквы.
-      final padX = rect.width * 0.04 + 2;
-      final padY = rect.height * 0.06 + 2;
-      final l = ((rect.left - padX) / imgW).clamp(0.0, 1.0);
-      final t = ((rect.top - padY) / imgH).clamp(0.0, 1.0);
-      final r = ((rect.right + padX) / imgW).clamp(0.0, 1.0);
-      final b = ((rect.bottom + padY) / imgH).clamp(0.0, 1.0);
-      if (r - l < 0.01 || b - t < 0.005) continue;
-      rawRegions.add((left: l, top: t, right: r, bottom: b, text: text));
+
+    if (isTesseractLabel(scriptLabel)) {
+      onStatus?.call('Распознаём текст (Tesseract OCR)...');
+      if (imgW <= 0 || imgH <= 0) {
+        throw Exception('Не удалось определить размер страницы');
+      }
+      final blocks = await TesseractOcrService.instance.recognize(
+        page.imagePath,
+        imageWidth: imgW,
+        imageHeight: imgH,
+        onStatus: onStatus,
+      );
+      for (final b in blocks) {
+        final text = b.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+        if (text.length < 2) continue;
+        if (!_looksLikeRealText(text)) continue;
+        if (b.right - b.left < 0.01 || b.bottom - b.top < 0.005) continue;
+        rawRegions.add((
+          left: b.left.clamp(0.0, 1.0),
+          top: b.top.clamp(0.0, 1.0),
+          right: b.right.clamp(0.0, 1.0),
+          bottom: b.bottom.clamp(0.0, 1.0),
+          text: text,
+        ));
+      }
+    } else {
+      onStatus?.call('Распознаём текст на странице...');
+      final recognizer = TextRecognizer(script: script);
+      final recognized = await recognizer.processImage(
+        InputImage.fromFilePath(page.imagePath),
+      );
+      for (final block in recognized.blocks) {
+        final text = block.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+        if (text.length < 2) continue;
+        // Отсеиваем «мусор» OCR (например, кириллицу, прочитанную латинской
+        // моделью): такие блоки только портили бы страницу квадратами.
+        if (!_looksLikeRealText(text)) continue;
+        final rect = block.boundingBox;
+        if (rect.width <= 0 || rect.height <= 0) continue;
+        if (imgW <= 0 || imgH <= 0) continue;
+        // Делаем прямоугольник чуть больше, чтобы перекрыть исходные буквы.
+        final padX = rect.width * 0.04 + 2;
+        final padY = rect.height * 0.06 + 2;
+        final l = ((rect.left - padX) / imgW).clamp(0.0, 1.0);
+        final t = ((rect.top - padY) / imgH).clamp(0.0, 1.0);
+        final r = ((rect.right + padX) / imgW).clamp(0.0, 1.0);
+        final b = ((rect.bottom + padY) / imgH).clamp(0.0, 1.0);
+        if (r - l < 0.01 || b - t < 0.005) continue;
+        rawRegions.add((left: l, top: t, right: r, bottom: b, text: text));
+      }
+      await recognizer.close();
     }
 
     if (rawRegions.isEmpty) {
@@ -82,12 +126,34 @@ class ComicPageTranslator {
       return const [];
     }
 
-    onStatus?.call('Переводим ${rawRegions.length} фрагм...');
-    final outputs = await translator.translateBatchWithAlignments(
-      paragraphs: rawRegions.map((e) => e.text).toList(),
-      previousContext: const [],
-      targetLanguage: targetLanguage,
-    );
+    final targetIsRussian =
+        targetLanguage.toLowerCase().contains('russian') ||
+            targetLanguage.toLowerCase().contains('рус');
+    final toTranslateIndexes = <int>[];
+    final translations = List<String?>.filled(rawRegions.length, null);
+    for (int i = 0; i < rawRegions.length; i++) {
+      final text = rawRegions[i].text;
+      if (targetIsRussian && _isMostlyCyrillic(text)) {
+        // Текст уже на русском — не гоняем его через переводчик.
+        translations[i] = text;
+      } else {
+        toTranslateIndexes.add(i);
+      }
+    }
+    onStatus?.call('Переводим ${toTranslateIndexes.length} фрагм...');
+    final outputs = toTranslateIndexes.isEmpty
+        ? const <TranslatedParagraphOutput>[]
+        : await translator.translateBatchWithAlignments(
+            paragraphs: toTranslateIndexes
+                .map((i) => rawRegions[i].text)
+                .toList(),
+            previousContext: const [],
+            targetLanguage: targetLanguage,
+          );
+    for (int k = 0; k < toTranslateIndexes.length; k++) {
+      final idx = toTranslateIndexes[k];
+      translations[idx] = k < outputs.length ? outputs[k].translation.trim() : '';
+    }
 
     final colorsSource = rgba ??
         await _decodeImage(
@@ -98,8 +164,7 @@ class ComicPageTranslator {
     final regions = <ComicTextRegion>[];
     for (int i = 0; i < rawRegions.length; i++) {
       final raw = rawRegions[i];
-      final translated =
-          i < outputs.length ? outputs[i].translation.trim() : '';
+      final translated = (translations[i] ?? '').trim();
       final colors = colorsSource != null
           ? _sampleColors(
               colorsSource.rgba,
@@ -165,6 +230,18 @@ class ComicPageTranslator {
     } catch (_) {
       return null;
     }
+  }
+
+  static bool _isMostlyCyrillic(String text) {
+    var letters = 0;
+    var cyr = 0;
+    for (final rune in text.runes) {
+      final ch = String.fromCharCode(rune);
+      if (!RegExp(r'[\p{L}]', unicode: true).hasMatch(ch)) continue;
+      letters++;
+      if (rune >= 0x0400 && rune <= 0x04FF) cyr++;
+    }
+    return letters > 0 && cyr / letters >= 0.6;
   }
 
   static bool _looksLikeRealText(String text) {

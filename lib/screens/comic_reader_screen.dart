@@ -129,8 +129,10 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     _autoTranslate = prefs.getBool('comic_auto_translate') ?? true;
     final savedScript = prefs.getString('comic_ocr_script');
     if (savedScript != null &&
-        ComicPageTranslator.scriptLabels.containsKey(savedScript)) {
+        ComicPageTranslator.ocrOptions.contains(savedScript)) {
       _ocrScriptLabel = savedScript;
+    } else if (savedScript == 'Латиница (EN, RU, EU)') {
+      _ocrScriptLabel = 'Латиница (EN, EU)';
     }
 
     try {
@@ -479,8 +481,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   // ---------------------------------------------------------------------------
 
   TextRecognitionScript get _ocrScript =>
-      ComicPageTranslator.scriptLabels[_ocrScriptLabel] ??
-      TextRecognitionScript.latin;
+      ComicPageTranslator.resolveScript(_ocrScriptLabel);
 
   List<int> _chapterPageIndices(int chapterIndex) {
     final result = <int>[];
@@ -505,6 +506,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
         translator: widget.translatorService,
         targetLanguage: widget.initialSettings.targetLanguage,
         script: _ocrScript,
+        scriptLabel: _ocrScriptLabel,
         onStatus: (status) {
           if (!mounted) return;
           setState(() => _pageStatus[pageIndex] = status);
@@ -1658,7 +1660,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
                     Wrap(
                       spacing: 6,
                       runSpacing: 6,
-                      children: ComicPageTranslator.scriptLabels.keys.map((label) {
+                      children: ComicPageTranslator.ocrOptions.map((label) {
                         final selected = label == _ocrScriptLabel;
                         return InkWell(
                           borderRadius: BorderRadius.circular(18),

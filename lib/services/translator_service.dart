@@ -104,10 +104,11 @@ class TranslatorService {
     final clean = selectedText.trim();
     if (clean.isEmpty) return '';
 
-    final sourceLang = _isCyrillic(clean)
-        ? TranslateLanguage.russian
-        : TranslateLanguage.english;
-    final effectiveTarget = _isCyrillic(clean) ? 'English' : targetLanguage;
+    final sourceLang =
+        OfflineTranslatorService.instance.detectSourceLanguage(clean);
+    final effectiveTarget = sourceLang == TranslateLanguage.russian
+        ? 'English'
+        : targetLanguage;
 
     if (settings.engineMode == TranslationEngineMode.offlineNeural) {
       try {
