@@ -14,7 +14,7 @@ class ComicPageTranslator {
   static final ComicPageTranslator instance = ComicPageTranslator._();
 
   static const Map<String, TextRecognitionScript> scriptLabels = {
-    'Латиница (EN, RU, EU)': TextRecognitionScript.latin,
+    'Латиница (EN, EU)': TextRecognitionScript.latin,
     'Японский': TextRecognitionScript.japanese,
     'Китайский': TextRecognitionScript.chinese,
     'Корейский': TextRecognitionScript.korean,
@@ -60,6 +60,9 @@ class ComicPageTranslator {
     for (final block in recognized.blocks) {
       final text = block.text.replaceAll(RegExp(r'\s+'), ' ').trim();
       if (text.length < 2) continue;
+      // Отсеиваем «мусор» OCR (например, кириллицу, прочитанную латинской
+      // моделью): такие блоки только портили бы страницу квадратами.
+      if (!_looksLikeRealText(text)) continue;
       final rect = block.boundingBox;
       if (rect.width <= 0 || rect.height <= 0) continue;
       if (imgW <= 0 || imgH <= 0) continue;
@@ -164,6 +167,38 @@ class ComicPageTranslator {
     }
   }
 
+  static bool _looksLikeRealText(String text) {
+    final trimmed = text.trim();
+    if (trimmed.length < 2) return false;
+    var letters = 0;
+    var total = 0;
+    for (final rune in trimmed.runes) {
+      final ch = String.fromCharCode(rune);
+      if (RegExp(r'\s').hasMatch(ch)) continue;
+      total++;
+      if (RegExp(r'[\p{L}\p{N}]', unicode: true).hasMatch(ch)) letters++;
+    }
+    if (total == 0 || letters / total < 0.6) return false;
+    final tokens = trimmed.split(RegExp(r'\s+'));
+    var letterTokens = 0;
+    var goodTokens = 0;
+    var letterChars = 0;
+    for (final t in tokens) {
+      final clean = t.replaceAll(RegExp(r'[^\p{L}]', unicode: true), '');
+      if (clean.isEmpty) continue;
+      letterTokens++;
+      letterChars += clean.length;
+      if (clean.length >= 2) goodTokens++;
+    }
+    if (letterTokens == 0) return false;
+    final avgLen = letterChars / letterTokens;
+    final goodRatio = goodTokens / letterTokens;
+    // Нормальный текст: слова в среднем от 2.2 букв, большинство — не
+    // одиночные буквы (последние характерны для неверно распознанного
+    // алфавита).
+    return avgLen >= 2.2 && goodRatio >= 0.55;
+  }
+
   /// Оценивает цвет фона «пузыря» по рамке вокруг текста и подбирает
   /// контрастный цвет букв.
   ({int bg, int fg}) _sampleColors(
@@ -181,39 +216,48 @@ class ComicPageTranslator {
     final y1 = (bottom * imgH).ceil().clamp(0, imgH - 1);
     if (x1 <= x0 || y1 <= y0) return (bg: 0xFFFFFFFF, fg: 0xFF111111);
 
-    int r = 0, g = 0, b = 0, count = 0;
-    void addPixel(int x, int y) {
-      if (x < 0 || y < 0 || x >= imgW || y >= imgH) return;
-      final idx = (y * imgW + x) * 4;
-      r += rgba[idx];
-      g += rgba[idx + 1];
-      b += rgba[idx + 2];
-      count++;
-    }
-
-    // Берём несколько колец внутри прямоугольника: они в основном
-    // приходятся на фон пузыря, а не на сами буквы.
-    final ring = (x1 - x0 < 16 || y1 - y0 < 16) ? 1 : 2;
-    final stepX = ((x1 - x0) / 40).ceil().clamp(1, 1000);
-    final stepY = ((y1 - y0) / 40).ceil().clamp(1, 1000);
-    for (int k = 0; k < ring; k++) {
-      for (int x = x0 + k; x <= x1 - k; x += stepX) {
-        addPixel(x, y0 + k);
-        addPixel(x, y1 - k);
+    final w = x1 - x0;
+    final h = y1 - y0;
+    // Сэмплируем внутренность области (без самой рамки, чтобы не захватить
+    // контур пузыря и фон рисунка), квантуем цвета и ищем доминирующий.
+    final stepX = (w / 48).ceil().clamp(1, 1000);
+    final stepY = (h / 48).ceil().clamp(1, 1000);
+    final buckets = <int, int>{};
+    final bucketSumR = <int, int>{};
+    final bucketSumG = <int, int>{};
+    final bucketSumB = <int, int>{};
+    var total = 0;
+    for (int y = y0 + 1; y < y1; y += stepY) {
+      for (int x = x0 + 1; x < x1; x += stepX) {
+        final idx = (y * imgW + x) * 4;
+        final r = rgba[idx];
+        final g = rgba[idx + 1];
+        final b = rgba[idx + 2];
+        final key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
+        buckets[key] = (buckets[key] ?? 0) + 1;
+        bucketSumR[key] = (bucketSumR[key] ?? 0) + r;
+        bucketSumG[key] = (bucketSumG[key] ?? 0) + g;
+        bucketSumB[key] = (bucketSumB[key] ?? 0) + b;
+        total++;
       }
-      for (int y = y0 + k; y <= y1 - k; y += stepY) {
-        addPixel(x0 + k, y);
-        addPixel(x1 - k, y);
-      }
     }
-    if (count == 0) return (bg: 0xFFFFFFFF, fg: 0xFF111111);
+    if (total == 0) return (bg: 0xFFFFFFFF, fg: 0xFF111111);
 
-    final ar = (r / count).round().clamp(0, 255);
-    final ag = (g / count).round().clamp(0, 255);
-    final ab = (b / count).round().clamp(0, 255);
-    final bg = 0xFF000000 | (ar << 16) | (ag << 8) | ab;
+    int bestKey = buckets.keys.first;
+    for (final entry in buckets.entries) {
+      if (entry.value > buckets[bestKey]!) bestKey = entry.key;
+    }
+    final cnt = buckets[bestKey]!;
+    final ar = (bucketSumR[bestKey]! / cnt).round().clamp(0, 255);
+    final ag = (bucketSumG[bestKey]! / cnt).round().clamp(0, 255);
+    final ab = (bucketSumB[bestKey]! / cnt).round().clamp(0, 255);
+    final uniformity = cnt / total;
+    // Если фон пёстрый (облачко на рисунке), оставляем лёгкую прозрачность,
+    // чтобы плашка не выглядела грубым квадратом.
+    final alpha = uniformity >= 0.22 ? 0xFF : 0xE6;
+    final bg = (alpha << 24) | (ar << 16) | (ag << 8) | ab;
     final luminance = 0.299 * ar + 0.587 * ag + 0.114 * ab;
-    final fg = luminance > 140 ? 0xFF111111 : 0xFFFFFFFF;
+    final fg = luminance > 140 ? 0xFF111111 : 0xFFF7F3EE;
     return (bg: bg, fg: fg);
   }
 }

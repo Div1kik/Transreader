@@ -2221,7 +2221,10 @@ class _ComicPageCanvas extends StatelessWidget {
     if (width < 4 || height < 4) return const SizedBox.shrink();
 
     final text = region.translatedText;
-    final radius = (width * 0.06).clamp(2.0, 8.0).toDouble();
+    final radius = (math.min(width, height) * 0.24).clamp(6.0, 22.0);
+    final bgColor = Color(region.bgColor);
+    final opaque = (region.bgColor >> 24) & 0xFF;
+    final hasAlpha = opaque < 0xFF;
 
     return Positioned(
       left: left,
@@ -2236,24 +2239,38 @@ class _ComicPageCanvas extends StatelessWidget {
           ),
           alignment: Alignment.center,
           decoration: BoxDecoration(
-            color: Color(region.bgColor),
+            color: bgColor,
             borderRadius: BorderRadius.circular(radius),
+            border: hasAlpha
+                ? Border.all(
+                    color: Color(region.textColor).withOpacity(0.18),
+                    width: 1,
+                  )
+                : null,
           ),
           child: LayoutBuilder(
             builder: (ctx, rc) {
-              return FittedBox(
-                fit: BoxFit.scaleDown,
-                alignment: Alignment.center,
-                child: SizedBox(
-                  width: rc.maxWidth,
-                  child: Text(
-                    text,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      color: Color(region.textColor),
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600,
-                      height: 1.12,
+              return Padding(
+                padding: EdgeInsets.symmetric(
+                  horizontal: width * 0.03,
+                  vertical: height * 0.06,
+                ),
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.center,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: rc.maxWidth * 0.94,
+                    ),
+                    child: Text(
+                      text,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: Color(region.textColor),
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                        height: 1.12,
+                      ),
                     ),
                   ),
                 ),

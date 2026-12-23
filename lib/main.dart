@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -9,6 +11,7 @@ import 'models/book_models.dart';
 import 'models/reader_theme_settings.dart';
 import 'screens/collection_browse_screen.dart';
 import 'screens/comic_reader_screen.dart';
+import 'screens/pdf_reader_screen.dart';
 import 'screens/reader_screen.dart';
 import 'screens/settings_screen.dart';
 import 'screens/stats_screen.dart';
@@ -729,6 +732,26 @@ class _LibraryScreenState extends State<LibraryScreen>
   Future<void> _openBook(Book book) async {
     final latestBook = await BookDatabase.instance.getBookById(book.id) ?? book;
     if (!mounted) return;
+    if (latestBook.format.toUpperCase() == 'PDF') {
+      try {
+        final docs = await getApplicationDocumentsDirectory();
+        final pdfPath = p.join(
+          docs.path,
+          'originals',
+          '${latestBook.id}.pdf',
+        );
+        if (await File(pdfPath).exists()) {
+          if (!mounted) return;
+          await Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) => PdfReaderScreen(book: latestBook),
+            ),
+          );
+          await _reloadAll();
+          return;
+        }
+      } catch (_) {}
+    }
     if (latestBook.isComic) {
       await Navigator.of(context).push(
         MaterialPageRoute(
