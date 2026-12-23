@@ -134,7 +134,7 @@ class TransReaderApp extends StatelessWidget {
   }
 }
 
-enum _LibraryGroupMode { all, author, series, smart, direction }
+enum _LibraryGroupMode { all, author, smart, direction }
 
 class _LibraryRow {
   final bool isHeader;
@@ -1589,15 +1589,13 @@ class _LibraryScreenState extends State<LibraryScreen>
             scrollDirection: Axis.horizontal,
             child: Row(
               children: [
-                _groupChip('Все', _LibraryGroupMode.all, accent),
+                _groupChip('Тип', _LibraryGroupMode.direction, accent),
                 const SizedBox(width: 6),
                 _groupChip('Авторы', _LibraryGroupMode.author, accent),
                 const SizedBox(width: 6),
-                _groupChip('Циклы', _LibraryGroupMode.series, accent),
+                _groupChip('Циклы', _LibraryGroupMode.smart, accent),
                 const SizedBox(width: 6),
-                _groupChip('Умные', _LibraryGroupMode.smart, accent),
-                const SizedBox(width: 6),
-                _groupChip('Направления', _LibraryGroupMode.direction, accent),
+                _groupChip('Все', _LibraryGroupMode.all, accent),
               ],
             ),
           ),
@@ -1729,21 +1727,38 @@ class _LibraryScreenState extends State<LibraryScreen>
         children: [
           _buildLibraryHeader(accent, filtered),
           Expanded(
-            child: ListView(
-              padding: const EdgeInsets.fromLTRB(12, 6, 12, 92),
-              children: [
-                _DirectionDeck(
-                  key: const ValueKey('library_direction_deck'),
-                  directions: dirs,
-                  activeIndex: activeIndex,
-                  accent: accent,
-                  onChanged: (i) => setState(() => _directionIndex = i),
-                  onOpen: () => _openDirectionCollection(active),
-                  coverBuilder: (book) => _buildBookCoverCard(book, accent),
+            child: CustomScrollView(
+              slivers: [
+                SliverPadding(
+                  padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
+                  sliver: SliverToBoxAdapter(
+                    child: _DirectionDeck(
+                      key: const ValueKey('library_direction_deck'),
+                      directions: dirs,
+                      activeIndex: activeIndex,
+                      accent: accent,
+                      onChanged: (i) =>
+                          setState(() => _directionIndex = i),
+                      onOpen: () => _openDirectionCollection(active),
+                      coverBuilder: (book) =>
+                          _buildBookCoverCard(book, accent),
+                    ),
+                  ),
                 ),
-                const SizedBox(height: 10),
-                for (final book in active.books)
-                  _buildBookCard(book, accent, p),
+                SliverPadding(
+                  padding: const EdgeInsets.fromLTRB(12, 10, 12, 92),
+                  sliver: SliverList(
+                    delegate: SliverChildBuilderDelegate(
+                      (context, i) => _buildBookCard(
+                        active.books[i],
+                        accent,
+                        p,
+                      ),
+                      childCount: active.books.length,
+                      addAutomaticKeepAlives: false,
+                    ),
+                  ),
+                ),
               ],
             ),
           ),
@@ -2257,7 +2272,7 @@ class _DirectionDeckState extends State<_DirectionDeck>
     super.initState();
     _controller = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 900),
+      duration: const Duration(milliseconds: 620),
     );
     _controller.addStatusListener((status) {
       if (status != AnimationStatus.completed) return;
@@ -2270,7 +2285,7 @@ class _DirectionDeckState extends State<_DirectionDeck>
     });
     // Автоматически перемешиваем колоду при входе в раздел.
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      Future.delayed(const Duration(milliseconds: 420), () {
+      Future.delayed(const Duration(milliseconds: 240), () {
         if (mounted) _shuffle();
       });
     });
@@ -2386,6 +2401,18 @@ class _DirectionDeckState extends State<_DirectionDeck>
               builder: (context, c) {
                 final cardW = math.min(c.maxWidth - 28, 340.0);
                 const cardH = 176.0;
+                // Карточки строим один раз на билд, чтобы анимация не
+                // пересоздавала деревья обложек на каждом кадре.
+                final cardWidgets = List<Widget>.generate(n, (depth) {
+                  final dir = dirs[(active + depth) % n];
+                  return _DirectionCard(
+                    direction: dir,
+                    width: cardW,
+                    height: cardH,
+                    darkness: 0,
+                    coverBuilder: widget.coverBuilder,
+                  );
+                });
                 return AnimatedBuilder(
                   animation: Listenable.merge([_controller, _dragOffset]),
                   builder: (context, _) {
@@ -2404,8 +2431,6 @@ class _DirectionDeckState extends State<_DirectionDeck>
                     final children = <Widget>[];
                     // Рисуем от самой глубокой карты к верхней.
                     for (var depth = n - 1; depth >= 0; depth--) {
-                      final dirIndex = (active + depth) % n;
-                      final dir = dirs[dirIndex];
                       double scale;
                       double dy;
                       double darkness;
@@ -2427,6 +2452,29 @@ class _DirectionDeckState extends State<_DirectionDeck>
                         dy = 12 * eff;
                         darkness = (0.32 * eff).clamp(0.0, 0.5);
                       }
+                      final card = cardWidgets[depth];
+                      final shaded = darkness > 0.001
+                          ? SizedBox(
+                              width: cardW,
+                              height: cardH,
+                              child: Stack(
+                                fit: StackFit.expand,
+                                children: [
+                                  card,
+                                  IgnorePointer(
+                                    child: DecoratedBox(
+                                      decoration: BoxDecoration(
+                                        color: Colors.black
+                                            .withOpacity(darkness),
+                                        borderRadius:
+                                            BorderRadius.circular(22),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            )
+                          : card;
                       children.add(
                         Transform.translate(
                           offset: Offset(tx, dy),
@@ -2436,13 +2484,7 @@ class _DirectionDeckState extends State<_DirectionDeck>
                               scale: scale,
                               child: Opacity(
                                 opacity: opacity.clamp(0.0, 1.0),
-                                child: _DirectionCard(
-                                  direction: dir,
-                                  width: cardW,
-                                  height: cardH,
-                                  darkness: darkness,
-                                  coverBuilder: widget.coverBuilder,
-                                ),
+                                child: shaded,
                               ),
                             ),
                           ),

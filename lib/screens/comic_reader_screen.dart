@@ -62,7 +62,6 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   String _ocrScriptLabel =
       'Латиница (EN, RU, EU)';
 
-  final GlobalKey _canvasKey = GlobalKey();
   PageController? _galleryController;
   final ScrollController _verticalController = ScrollController();
   List<List<ComicPage>> _spreads = [];
@@ -75,7 +74,8 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   bool _autoErrorShown = false;
   int? _queueStreamPage;
   bool _queueWasActiveForBook = false;
-  OverlayEntry? _bubbleEntry;
+  ComicTextRegion? _enlargedRegion;
+  Rect? _enlargedOrigin;
 
   ComicTranslationQueue get _queue => ComicTranslationQueue.instance;
   ComicQueueState get _queueState => _queue.state;
@@ -110,7 +110,6 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     _saveDebounce?.cancel();
     _saveProgressNow();
     BookDatabase.instance.createAutoBackup(force: true);
-    _removeBubbleOverlay();
     _galleryController?.dispose();
     _verticalController.dispose();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
@@ -742,7 +741,6 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     return Scaffold(
       backgroundColor: _bg,
       body: Stack(
-        key: _canvasKey,
         children: [
           Positioned.fill(child: _buildCanvas()),
           if (_showControls) Positioned(top: 0, left: 0, right: 0, child: _buildTopBar()),
@@ -750,6 +748,21 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
             Positioned(left: 0, right: 0, bottom: 0, child: _buildBottomBar()),
           if (_batchRunning) _buildBatchOverlay(),
           if (_loadingPageTranslating) _buildTranslatingOverlay(),
+          if (_enlargedRegion != null)
+            Positioned.fill(
+              child: _EnlargedBubbleOverlay(
+                key: ValueKey(_enlargedRegion),
+                region: _enlargedRegion!,
+                originRect: _enlargedOrigin ?? Rect.zero,
+                onClosed: () {
+                  if (!mounted) return;
+                  setState(() {
+                    _enlargedRegion = null;
+                    _enlargedOrigin = null;
+                  });
+                },
+              ),
+            ),
         ],
       ),
     );
@@ -862,6 +875,11 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
               rtl: _rtl,
               enabled: !_isZoomed,
               width: viewportSize.width,
+              aspect: spreadPages.fold<double>(
+                0,
+                (acc, p) => acc + _aspectOf(p),
+              ),
+              contentBuilder: (i) => _buildSpreadContent(spreads[i]),
               child: _buildSpreadContent(spreadPages),
             ),
           ),
@@ -871,11 +889,9 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
           maxScale: PhotoViewComputedScale.covered * 4.0,
           onTapUp: (ctx, details, value) {
             if (_isZoomed) return;
-            if (_tryOpenBubbleInSpread(
-              spreadPages,
-              details.localPosition,
-              viewportSize,
-            )) {
+            final region = _translatedRegionAt(details.globalPosition);
+            if (region != null) {
+              _openEnlargedRegion(region);
               return;
             }
             _handleTap(details.localPosition, constraints.maxWidth);
@@ -949,7 +965,11 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
       onTapUp: (details) {
-        if (_tryOpenBubbleInVertical(details.localPosition, width)) return;
+        final region = _translatedRegionAt(details.globalPosition);
+        if (region != null) {
+          _openEnlargedRegion(region);
+          return;
+        }
         final dx = details.localPosition.dx;
         if (dx < width * 0.22) {
           if (_rtl) {
@@ -1013,135 +1033,46 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     );
   }
 
-  /// Ищет переведённое облачко под точкой (координаты нормализованы 0..1).
-  ComicTextRegion? _hitRegion(ComicPage page, double nx, double ny) {
-    // Небольшой запас, чтобы по маленьким облачкам было проще попасть.
-    const pad = 0.012;
-    for (final r in page.regions.reversed) {
-      if (!r.hasTranslation) continue;
-      final l = r.left.clamp(0.0, 1.0).toDouble();
-      final t = r.top.clamp(0.0, 1.0).toDouble();
-      final rr = r.right.clamp(0.0, 1.0).toDouble();
-      final b = r.bottom.clamp(0.0, 1.0).toDouble();
-      if (nx >= l - pad &&
-          nx <= rr + pad &&
-          ny >= t - pad &&
-          ny <= b + pad) {
-        return r;
+  /// Ищет переведённое облачко под глобальной точкой тапа, используя
+  /// реальные экранные прямоугольники отрисованных пузырей (GlobalObjectKey).
+  ComicTextRegion? _translatedRegionAt(Offset globalPosition) {
+    if (!_translationVisible) return null;
+    for (final page in _pages) {
+      for (final region in page.regions.reversed) {
+        if (!region.hasTranslation) continue;
+        final ctx = GlobalObjectKey(region).currentContext;
+        if (ctx == null) continue;
+        final box = ctx.findRenderObject();
+        if (box is RenderBox && box.hasSize && box.attached) {
+          final rect = box.localToGlobal(Offset.zero) & box.size;
+          if (rect.inflate(8).contains(globalPosition)) return region;
+        }
       }
     }
     return null;
   }
 
-  Rect _canvasGlobalRect(Rect local) {
-    final box = _canvasKey.currentContext?.findRenderObject();
-    if (box is RenderBox && box.hasSize) {
-      return local.shift(box.localToGlobal(Offset.zero));
-    }
-    return local;
-  }
-
-  /// Тап по облачку в постраничном режиме: координаты приходят из
-  /// PhotoView.onTapUp (относительно области просмотра).
-  bool _tryOpenBubbleInSpread(
-    List<ComicPage> pages,
-    Offset localPosition,
-    Size viewport,
-  ) {
-    if (!_translationVisible || pages.isEmpty) return false;
-    final totalAspect = pages.fold<double>(
-      0,
-      (acc, p) => acc + _aspectOf(p),
-    );
-    final aspect = totalAspect <= 0 ? 0.68 : totalAspect;
-    final spreadW = math.min(viewport.width, viewport.height * aspect);
-    final spreadH = spreadW / aspect;
-    final spreadRect = Rect.fromLTWH(
-      (viewport.width - spreadW) / 2,
-      (viewport.height - spreadH) / 2,
-      spreadW,
-      spreadH,
-    );
-    if (!spreadRect.contains(localPosition)) return false;
-    final ordered = _rtl ? pages.reversed.toList() : pages;
-    var slotLeft = spreadRect.left;
-    for (final page in ordered) {
-      final pageW = spreadW * _aspectOf(page) / aspect;
-      if (localPosition.dx <= slotLeft + pageW) {
-        final nx = ((localPosition.dx - slotLeft) / pageW).clamp(0.0, 1.0);
-        final ny = ((localPosition.dy - spreadRect.top) / spreadH)
-            .clamp(0.0, 1.0);
-        final region = _hitRegion(page, nx, ny);
-        if (region == null) return false;
-        final localRect = Rect.fromLTWH(
-          slotLeft + region.left.clamp(0.0, 1.0) * pageW,
-          spreadRect.top + region.top.clamp(0.0, 1.0) * spreadH,
-          region.width * pageW,
-          region.height * spreadH,
-        );
-        _openEnlargedRegion(region, _canvasGlobalRect(localRect));
-        return true;
-      }
-      slotLeft += pageW;
-    }
-    return false;
-  }
-
-  /// Тап по облачку в вертикальном (вебтун) режиме.
-  bool _tryOpenBubbleInVertical(Offset localPosition, double width) {
-    if (!_translationVisible || _pages.isEmpty) return false;
-    final scroll =
-        _verticalController.hasClients ? _verticalController.offset : 0.0;
-    final contentY = scroll + localPosition.dy;
-    var acc = 0.0;
-    for (int i = 0; i < _pages.length; i++) {
-      final h = _verticalHeightForPage(i, width);
-      if (contentY >= acc && contentY < acc + h) {
-        final page = _pages[i];
-        final nx = (localPosition.dx / width).clamp(0.0, 1.0);
-        final ny = ((contentY - acc) / h).clamp(0.0, 1.0);
-        final region = _hitRegion(page, nx, ny);
-        if (region == null) return false;
-        final localRect = Rect.fromLTWH(
-          region.left.clamp(0.0, 1.0) * width,
-          acc - scroll + region.top.clamp(0.0, 1.0) * h,
-          region.width * width,
-          region.height * h,
-        );
-        _openEnlargedRegion(region, _canvasGlobalRect(localRect));
-        return true;
-      }
-      acc += h;
-    }
-    return false;
-  }
-
   /// Тап по переведённому «облачку» — оно «вылетает» из своего места
   /// и увеличивается до читаемой карточки по центру экрана.
-  void _openEnlargedRegion(ComicTextRegion region, Rect originRect) {
+  void _openEnlargedRegion(ComicTextRegion region) {
     if (!region.hasTranslation) return;
-    _removeBubbleOverlay();
-    final overlay = Overlay.of(context, rootOverlay: true);
-    late final OverlayEntry entry;
-    entry = OverlayEntry(
-      builder: (_) => _EnlargedBubbleOverlay(
-        region: region,
-        originRect: originRect,
-        onClosed: () {
-          if (_bubbleEntry == entry) _bubbleEntry = null;
-          entry.remove();
-        },
-      ),
-    );
-    _bubbleEntry = entry;
-    overlay.insert(entry);
-  }
-
-  void _removeBubbleOverlay() {
-    final entry = _bubbleEntry;
-    if (entry == null) return;
-    _bubbleEntry = null;
-    if (entry.mounted) entry.remove();
+    Rect origin;
+    final box =
+        GlobalObjectKey(region).currentContext?.findRenderObject();
+    if (box is RenderBox && box.hasSize && box.attached) {
+      origin = box.localToGlobal(Offset.zero) & box.size;
+    } else {
+      final size = MediaQuery.of(context).size;
+      origin = Rect.fromCenter(
+        center: size.center(Offset.zero),
+        width: 120,
+        height: 80,
+      );
+    }
+    setState(() {
+      _enlargedRegion = region;
+      _enlargedOrigin = origin;
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -2284,6 +2215,7 @@ class _ComicPageCanvas extends StatelessWidget {
       height: height,
       child: IgnorePointer(
         child: Container(
+          key: GlobalObjectKey(region),
           padding: EdgeInsets.symmetric(
             horizontal: width * 0.045,
             vertical: height * 0.04,
@@ -2320,15 +2252,17 @@ class _ComicPageCanvas extends StatelessWidget {
   }
 }
 
-/// Реалистичное 3D-перелистывание страницы комикса: лист поворачивается
-/// вокруг корешка с перспективой, изгибается (блик + тень у сгиба),
-/// отбрасывает тень на следующую страницу и показывает оборотную сторону.
+/// 3D-перелистывание страницы комикса: лист поворачивается вокруг
+/// корешка с перспективой, изгибается (блик и тень у сгиба), а под ним
+/// видна следующая страница. В покое каждая страница показывает себя сама.
 class _PageCurl extends StatelessWidget {
   final PageController controller;
   final int index;
   final bool rtl;
   final bool enabled;
   final double width;
+  final double aspect;
+  final Widget Function(int index) contentBuilder;
   final Widget child;
 
   const _PageCurl({
@@ -2337,137 +2271,149 @@ class _PageCurl extends StatelessWidget {
     required this.rtl,
     required this.enabled,
     required this.width,
+    required this.aspect,
+    required this.contentBuilder,
     required this.child,
   });
 
   @override
   Widget build(BuildContext context) {
     if (!enabled) return child;
-    return AnimatedBuilder(
-      animation: controller,
-      child: child,
-      builder: (context, child) {
-        if (!controller.hasClients) return child!;
-        final page = controller.page;
-        if (page == null) return child!;
-        final delta = (index - page).clamp(-1.0, 1.0);
-        // Гасим собственный сдвиг PageView — страницы стоят на своих местах,
-        // а перелистывание делает сам лист.
-        final pinDx = rtl ? delta * width : -delta * width;
-        final base = page.floor();
-        final frac = (page - base).clamp(0.0, 1.0);
-        final turning = frac > 0.0005 && frac < 0.9995;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final viewportW = constraints.maxWidth;
+        final viewportH = constraints.maxHeight;
+        return AnimatedBuilder(
+          animation: controller,
+          child: child,
+          builder: (context, child) {
+            if (!controller.hasClients) return child!;
+            final page = controller.page;
+            if (page == null) return child!;
+            final base = page.floor();
+            final frac = (page - base).clamp(0.0, 1.0);
+            if (frac < 0.0008 || frac > 0.9992) return child!;
+            if (index == base) {
+              // Текущая страница на время перелистывания рисуется
+              // внутри композита следующей страницы — не дублируем.
+              return const SizedBox.shrink();
+            }
+            if (index != base + 1) return child!;
 
-        if (index < base || index > base + 1) {
-          return Transform.translate(
-            offset: Offset(pinDx, 0),
-            child: child,
-          );
-        }
+            final delta = index - page;
+            final pinDx = rtl ? delta * width : -delta * width;
 
-        if (index == base) {
-          if (!turning) {
-            return delta.abs() < 0.0005
-                ? child!
-                : Transform.translate(
-                    offset: Offset(pinDx, 0),
-                    child: child,
+            final spreadAspect = aspect <= 0 ? 0.68 : aspect;
+            final spreadW = math.min(viewportW, viewportH * spreadAspect);
+            final spreadH = spreadW / spreadAspect;
+            final left = (viewportW - spreadW) / 2;
+            final top = (viewportH - spreadH) / 2;
+
+            final angle = math.pi * frac * (rtl ? -1 : 1);
+            final crease = math.sin(frac * math.pi);
+            final frontVisible = frac < 0.5;
+            final hinge =
+                rtl ? Alignment.centerRight : Alignment.centerLeft;
+            final far =
+                rtl ? Alignment.centerLeft : Alignment.centerRight;
+
+            final sheetContent = contentBuilder(base);
+            final Widget sheetFace = frontVisible
+                ? sheetContent
+                : Container(
+                    color: const Color(0xFF17130F),
+                    child: Opacity(
+                      opacity: 0.12,
+                      child: Transform(
+                        alignment: Alignment.center,
+                        transform:
+                            Matrix4.identity()..scale(-1.0, 1.0, 1.0),
+                        child: sheetContent,
+                      ),
+                    ),
                   );
-          }
-          // Страница под перелистываемым листом: чуть проседает и темнеет
-          // у корешка от падающей тени.
-          final lift = math.sin(frac * math.pi);
-          final shade = 0.46 * lift;
-          final hinge = rtl ? Alignment.centerRight : Alignment.centerLeft;
-          final far = rtl ? Alignment.centerLeft : Alignment.centerRight;
-          return Transform.translate(
-            offset: Offset(pinDx, 0),
-            child: Transform.scale(
-              scale: 1 - 0.02 * lift,
+
+            final matrix = Matrix4.identity()
+              ..setEntry(3, 2, 0.0014)
+              ..translate(0.0, -8.0 * crease)
+              ..rotateY(angle);
+
+            return Transform.translate(
+              offset: Offset(pinDx, 0),
               child: Stack(
                 fit: StackFit.expand,
                 children: [
                   child!,
-                  if (shade > 0.001)
+                  // Тень листа на странице под ним.
+                  if (crease > 0.001)
                     IgnorePointer(
                       child: DecoratedBox(
                         decoration: BoxDecoration(
                           gradient: LinearGradient(
                             begin: hinge,
                             end: far,
-                            stops: const [0.0, 0.38, 1.0],
+                            stops: const [0.0, 0.45, 1.0],
                             colors: [
-                              Colors.black.withOpacity(shade),
-                              Colors.black.withOpacity(shade * 0.35),
+                              Colors.black.withOpacity(0.5 * crease),
+                              Colors.black.withOpacity(0.22 * crease),
                               Colors.transparent,
                             ],
                           ),
                         ),
                       ),
                     ),
+                  Positioned(
+                    left: left,
+                    top: top,
+                    width: spreadW,
+                    height: spreadH,
+                    child: Transform(
+                      alignment: hinge,
+                      transform: matrix,
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(3),
+                            child: sheetFace,
+                          ),
+                          if (crease > 0.001)
+                            IgnorePointer(
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  gradient: LinearGradient(
+                                    begin: hinge,
+                                    end: far,
+                                    stops: const [
+                                      0.0,
+                                      0.16,
+                                      0.55,
+                                      0.88,
+                                      1.0,
+                                    ],
+                                    colors: [
+                                      Colors.black
+                                          .withOpacity(0.45 * crease),
+                                      Colors.white
+                                          .withOpacity(0.12 * crease),
+                                      Colors.transparent,
+                                      Colors.white
+                                          .withOpacity(0.22 * crease),
+                                      Colors.black
+                                          .withOpacity(0.20 * crease),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
                 ],
               ),
-            ),
-          );
-        }
-
-        // index == base + 1: сам перелистываемый лист.
-        // folded: 1 — лист «сложен» за корешком, 0 — лежит ровно.
-        final folded = 1 - frac;
-        final angle = math.pi * folded * (rtl ? 1 : -1);
-        final crease = math.sin(frac * math.pi);
-        final frontVisible = folded < 0.5;
-        final matrix = Matrix4.identity()
-          ..setEntry(3, 2, 0.0011)
-          ..rotateY(angle);
-        final hinge = rtl ? Alignment.centerRight : Alignment.centerLeft;
-        final far = rtl ? Alignment.centerLeft : Alignment.centerRight;
-        return Transform.translate(
-          offset: Offset(pinDx, 0),
-          child: Transform(
-            alignment: hinge,
-            transform: matrix,
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                if (frontVisible)
-                  child!
-                else
-                  // Оборотная сторона листа.
-                  Container(
-                    color: const Color(0xFF15120F),
-                    child: Opacity(
-                      opacity: 0.12,
-                      child: Transform(
-                        alignment: Alignment.center,
-                        transform: Matrix4.identity()
-                          ..scale(-1.0, 1.0, 1.0),
-                        child: child,
-                      ),
-                    ),
-                  ),
-                if (crease > 0.001)
-                  IgnorePointer(
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: hinge,
-                          end: far,
-                          stops: const [0.0, 0.10, 0.55, 0.86, 1.0],
-                          colors: [
-                            Colors.black.withOpacity(0.45 * crease),
-                            Colors.white.withOpacity(0.10 * crease),
-                            Colors.transparent,
-                            Colors.white.withOpacity(0.20 * crease),
-                            Colors.black.withOpacity(0.24 * crease),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-          ),
+            );
+          },
         );
       },
     );
@@ -2482,6 +2428,7 @@ class _EnlargedBubbleOverlay extends StatefulWidget {
   final VoidCallback onClosed;
 
   const _EnlargedBubbleOverlay({
+    super.key,
     required this.region,
     required this.originRect,
     required this.onClosed,
