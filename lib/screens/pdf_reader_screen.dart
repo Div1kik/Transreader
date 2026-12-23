@@ -115,7 +115,9 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
       final image = await page.render(
         width: renderW,
         height: renderW * aspect,
-        format: pdfx.PdfPageImageFormat.png,
+        format: pdfx.PdfPageImageFormat.jpeg,
+        quality: 92,
+        backgroundColor: '#FFFFFF',
       );
       await page.close();
       final bytes = image?.bytes;
@@ -257,13 +259,16 @@ class _PdfPageViewState extends State<_PdfPageView> {
             ),
           );
         }
-        return Image.memory(
-          bytes,
-          fit: BoxFit.contain,
-          width: double.infinity,
-          height: double.infinity,
-          gaplessPlayback: true,
-          filterQuality: FilterQuality.medium,
+        return Container(
+          color: Colors.white,
+          child: Image.memory(
+            bytes,
+            fit: BoxFit.contain,
+            width: double.infinity,
+            height: double.infinity,
+            gaplessPlayback: true,
+            filterQuality: FilterQuality.medium,
+          ),
         );
       },
     );

@@ -2202,7 +2202,13 @@ class _ComicPageCanvas extends StatelessWidget {
                 ),
               ),
               if (showTranslation)
-                for (final region in regions) _buildRegionOverlay(region, w, h),
+                for (final region in regions)
+                  _buildRegionOverlay(
+                    region,
+                    w,
+                    h,
+                    MediaQuery.textScalerOf(context),
+                  ),
             ],
           );
         },
@@ -2214,6 +2220,7 @@ class _ComicPageCanvas extends StatelessWidget {
     ComicTextRegion region,
     double w,
     double h,
+    TextScaler textScaler,
   ) {
     if (!region.hasTranslation) return const SizedBox.shrink();
     final left = region.left.clamp(0.0, 1.0) * w;
@@ -2222,22 +2229,62 @@ class _ComicPageCanvas extends StatelessWidget {
     final height = region.height * h;
     if (width < 4 || height < 4) return const SizedBox.shrink();
 
-    final text = region.translatedText;
+    final text = region.translatedText.trim();
+    if (text.isEmpty) return const SizedBox.shrink();
     final radius = (math.min(width, height) * 0.24).clamp(6.0, 22.0);
     final bgColor = Color(region.bgColor);
     final opaque = (region.bgColor >> 24) & 0xFF;
     final hasAlpha = opaque < 0xFF;
 
+    // Подбираем кегль и размер плашки так, чтобы перевод читался, а не
+    // превращался в столбик мелких букв. Плашка может слегка расшириться
+    // вокруг исходного пузыря, но остаётся в пределах страницы.
+    final baseStyle = TextStyle(
+      color: Color(region.textColor),
+      fontWeight: FontWeight.w600,
+      height: 1.16,
+    );
+    double measureHeight(double fontSize, double maxWidth) {
+      final tp = TextPainter(
+        text: TextSpan(text: text, style: baseStyle.copyWith(fontSize: fontSize)),
+        textDirection: TextDirection.ltr,
+        textScaler: textScaler,
+        textAlign: TextAlign.center,
+      )..layout(maxWidth: maxWidth);
+      return tp.height;
+    }
+
+    final maxW = math.min(w * 0.88, math.max(width * 1.6, width + 48));
+    final maxH = math.min(h * 0.85, math.max(height * 2.4, height + 90));
+    final boxW = math.min(maxW, math.max(width, width * 1.22));
+    final innerW = math.max(12.0, boxW * 0.92);
+    final padH = math.max(4.0, height * 0.08);
+
+    double fontSize = (height * 0.52).clamp(10.0, 26.0);
+    while (fontSize > 7.5 &&
+        measureHeight(fontSize, innerW) + padH * 2 > maxH) {
+      fontSize -= 0.5;
+    }
+    final textH = measureHeight(fontSize, innerW);
+    final boxH = math.min(maxH, math.max(height, textH + padH * 2));
+
+    final boxLeft = (left + width / 2 - boxW / 2)
+        .clamp(0.0, math.max(0.0, w - boxW))
+        .toDouble();
+    final boxTop = (top + height / 2 - boxH / 2)
+        .clamp(0.0, math.max(0.0, h - boxH))
+        .toDouble();
+
     return Positioned(
-      left: left,
-      top: top,
-      width: width,
-      height: height,
+      left: boxLeft,
+      top: boxTop,
+      width: boxW,
+      height: boxH,
       child: IgnorePointer(
         child: Container(
           padding: EdgeInsets.symmetric(
-            horizontal: width * 0.045,
-            vertical: height * 0.04,
+            horizontal: boxW * 0.05,
+            vertical: padH,
           ),
           alignment: Alignment.center,
           decoration: BoxDecoration(
@@ -2250,34 +2297,14 @@ class _ComicPageCanvas extends StatelessWidget {
                   )
                 : null,
           ),
-          child: LayoutBuilder(
-            builder: (ctx, rc) {
-              return Padding(
-                padding: EdgeInsets.symmetric(
-                  horizontal: width * 0.03,
-                  vertical: height * 0.06,
-                ),
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  alignment: Alignment.center,
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(
-                      maxWidth: rc.maxWidth * 0.94,
-                    ),
-                    child: Text(
-                      text,
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        color: Color(region.textColor),
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
-                        height: 1.12,
-                      ),
-                    ),
-                  ),
-                ),
-              );
-            },
+          child: Text(
+            text,
+            textAlign: TextAlign.center,
+            softWrap: true,
+            style: baseStyle.copyWith(
+              fontSize: fontSize,
+              color: Color(region.textColor),
+            ),
           ),
         ),
       ),
