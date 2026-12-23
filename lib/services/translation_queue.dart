@@ -82,7 +82,23 @@ class TranslationQueueController {
   TranslationProgress get currentProgress => _current;
 
   bool _cancelRequested = false;
-  static const int batchSize = 5;
+
+  /// Размер пакета зависит от выбранной глубины перевода:
+  /// чем глубже, тем меньше абзацев в одном запросе (больше контекста
+  /// на абзац и, для художественного стиля, второй проход редактуры).
+  int get _batchSize {
+    switch (translator.settings.translationDepth) {
+      case TranslationDepth.fast:
+        return 8;
+      case TranslationDepth.balanced:
+        return 5;
+      case TranslationDepth.deep:
+        return 3;
+    }
+  }
+
+  int get _contextParagraphs =>
+      translator.settings.translationDepth == TranslationDepth.deep ? 6 : 3;
 
   TranslationQueueController({
     required this.db,
@@ -239,10 +255,12 @@ class TranslationQueueController {
             if (_cancelRequested) break;
           }
 
-          final batch = untranslated.skip(i).take(batchSize).toList();
+          final batch =
+              untranslated.skip(i).take(_batchSize).toList();
           final firstOrder = batch.first.orderIndex;
 
-          final contextStart = (firstOrder - 3).clamp(0, paragraphs.length);
+          final contextStart =
+              (firstOrder - _contextParagraphs).clamp(0, paragraphs.length);
           final previousContext = paragraphs
               .sublist(contextStart, firstOrder)
               .map((p) => p.sourceText)

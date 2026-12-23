@@ -13,6 +13,13 @@ enum TranslationStyleMode {
   technical,
 }
 
+/// Глубина перевода: чем выше, тем больше проходов/контекста и токенов.
+enum TranslationDepth {
+  fast,
+  balanced,
+  deep,
+}
+
 class ApiProviderProfile {
   final String id;
   final String name;
@@ -84,6 +91,7 @@ class ApiProviderProfile {
 class TranslatorSettings {
   final TranslationEngineMode engineMode;
   final TranslationStyleMode styleMode;
+  final TranslationDepth translationDepth;
   final String endpointUrl;
   final String apiKey;
   final String model;
@@ -95,6 +103,7 @@ class TranslatorSettings {
   const TranslatorSettings({
     this.engineMode = TranslationEngineMode.groqCloud,
     this.styleMode = TranslationStyleMode.literary,
+    this.translationDepth = TranslationDepth.balanced,
     this.endpointUrl = 'https://api.groq.com/openai/v1/chat/completions',
     this.apiKey = '',
     this.model = 'llama-3.3-70b-versatile',
@@ -162,6 +171,7 @@ class TranslatorSettings {
   TranslatorSettings copyWith({
     TranslationEngineMode? engineMode,
     TranslationStyleMode? styleMode,
+    TranslationDepth? translationDepth,
     String? endpointUrl,
     String? apiKey,
     String? model,
@@ -173,6 +183,7 @@ class TranslatorSettings {
     return TranslatorSettings(
       engineMode: engineMode ?? this.engineMode,
       styleMode: styleMode ?? this.styleMode,
+      translationDepth: translationDepth ?? this.translationDepth,
       endpointUrl: endpointUrl ?? this.endpointUrl,
       apiKey: apiKey ?? this.apiKey,
       model: model ?? this.model,
@@ -188,6 +199,7 @@ class TranslatorSettings {
 class SettingsService {
   static const _kEngineMode = 'translator_engine_mode';
   static const _kStyleMode = 'translator_style_mode';
+  static const _kDepth = 'translator_depth';
   static const _kEndpoint = 'translator_endpoint';
   static const _kApiKey = 'translator_api_key';
   static const _kModel = 'translator_model';
@@ -218,6 +230,8 @@ class SettingsService {
         prefs.getInt(_kEngineMode) ?? TranslationEngineMode.groqCloud.index;
     final styleIdx =
         prefs.getInt(_kStyleMode) ?? TranslationStyleMode.literary.index;
+    final depthIdx =
+        prefs.getInt(_kDepth) ?? TranslationDepth.balanced.index;
 
     final savedEndpoint = prefs.getString(_kEndpoint) ?? '';
     final effectiveEndpoint =
@@ -290,6 +304,8 @@ class SettingsService {
           .values[modeIdx.clamp(0, TranslationEngineMode.values.length - 1)],
       styleMode: TranslationStyleMode
           .values[styleIdx.clamp(0, TranslationStyleMode.values.length - 1)],
+      translationDepth: TranslationDepth
+          .values[depthIdx.clamp(0, TranslationDepth.values.length - 1)],
       endpointUrl: effectiveEndpoint,
       apiKey: savedApiKey,
       model: effectiveModel,
@@ -310,6 +326,7 @@ class SettingsService {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt(_kEngineMode, settings.engineMode.index);
     await prefs.setInt(_kStyleMode, settings.styleMode.index);
+    await prefs.setInt(_kDepth, settings.translationDepth.index);
     await prefs.setString(_kEndpoint, settings.endpointUrl.trim());
     await prefs.setString(_kApiKey, settings.apiKey.trim());
     await prefs.setString(_kModel, settings.model.trim());

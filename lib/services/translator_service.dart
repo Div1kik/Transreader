@@ -468,6 +468,7 @@ class TranslatorService {
     }
 
     final isTechnical = settings.styleMode == TranslationStyleMode.technical;
+    final depth = settings.translationDepth;
     final langName = _promptLanguageName(targetLanguage);
 
     final systemPrompt = isTechnical
@@ -501,16 +502,102 @@ class TranslatorService {
 ''';
 
     final userPrompt = '''
-ПРЕДЫДУЩИЙ КОНТЕСТ (оригинал для понимания терминов, родов и имён — не включать в ответ):
+ПРЕДЫДУЩИЙ КОНТЕКСТ (оригинал для понимания терминов, родов и имён — не включать в ответ):
 $contextBlock
 
 АБЗАЦЫ ДЛЯ ПЕРЕВОДА И ВЫРАВНИВАНИЯ СЛОВ (ровно ${paragraphs.length} шт.):
 ${jsonEncode(numberedInput)}
 ''';
 
+    final temperature = isTechnical
+        ? 0.1
+        : depth == TranslationDepth.fast
+            ? 0.2
+            : depth == TranslationDepth.deep
+                ? 0.3
+                : 0.32;
+
+    final content = await _postChat(
+      uri: uri,
+      provider: provider,
+      model: model,
+      systemPrompt: systemPrompt,
+      userPrompt: userPrompt,
+      temperature: temperature,
+    );
+
+    var result = _parseItemsResponse(
+      content: content,
+      model: model,
+      paragraphs: paragraphs,
+      targetLanguage: targetLanguage,
+    );
+
+    // Глубокая художественная глубина: второй проход — литературная
+    // редактура чернового перевода с учётом контекста.
+    if (depth == TranslationDepth.deep && !isTechnical) {
+      try {
+        final draftJson = <String, Map<String, String>>{
+          for (int i = 0; i < paragraphs.length; i++)
+            '$i': {
+              'source': paragraphs[i],
+              'draft': result[i].translation,
+            },
+        };
+        final polishSystem = '''
+Ты — старший литературный редактор и переводчик художественной прозы. Переводишь на $langName язык.
+Ниже дан черновой перевод абзацев вместе с оригиналом. Отредактируй черновик так, чтобы получился по-настоящему художественный, естественный и точный текст.
+
+Правила редактуры:
+1. Убери кальку, канцеляризмы и «машинные» обороты; сделай речь живой и ритмичной, сохранив смысл, атмосферу, юмор и напряжение оригинала.
+2. Сверь каждую фразу с оригиналом: ничего не выдумывай, не сокращай и не теряй детали; поправь неточности и неудачные слова.
+3. Проверь единообразие имён собственных, терминов, голосов персонажей и регистра речи по предыдущему контексту; склонения и согласования — по правилам языка.
+4. Сохрани разбиение на абзацы, переносы и авторскую пунктуацию; реплики комиксов — коротко и живо.
+5. Для каждого абзаца верни финальный перевод и обновлённую карту "align" вида {"слово_из_перевода": "word_from_source"} по тем же правилам (без артиклей и предлогов).
+6. Ответь СТРОГО валидным JSON-объектом без markdown-обёрток:
+{"items": [{"translation": "финальный перевод абзаца 0", "align": {"котел": "cauldron"}}, ...]}
+''';
+        final polishUser = '''
+ПРЕДЫДУЩИЙ КОНТЕКСТ (оригинал):
+$contextBlock
+
+ОРИГИНАЛ И ЧЕРНОВИК ПЕРЕВОДА (ровно ${paragraphs.length} шт.):
+${jsonEncode(draftJson)}
+''';
+        final polishedContent = await _postChat(
+          uri: uri,
+          provider: provider,
+          model: model,
+          systemPrompt: polishSystem,
+          userPrompt: polishUser,
+          temperature: 0.45,
+        );
+        result = _parseItemsResponse(
+          content: polishedContent,
+          model: model,
+          paragraphs: paragraphs,
+          targetLanguage: targetLanguage,
+        );
+      } catch (_) {
+        // Редактура не удалась (лимит, сеть, кривой JSON) — оставляем
+        // черновой перевод, чтобы не терять результат.
+      }
+    }
+
+    return result;
+  }
+
+  Future<String> _postChat({
+    required Uri uri,
+    required ApiProviderProfile provider,
+    required String model,
+    required String systemPrompt,
+    required String userPrompt,
+    required double temperature,
+  }) async {
     final body = jsonEncode({
       'model': model,
-      'temperature': isTechnical ? 0.1 : 0.32,
+      'temperature': temperature,
       'messages': [
         {'role': 'system', 'content': systemPrompt},
         {'role': 'user', 'content': userPrompt},
@@ -559,11 +646,18 @@ ${jsonEncode(numberedInput)}
     final decoded = jsonDecode(utf8.decode(response.bodyBytes));
     final content =
         decoded['choices']?[0]?['message']?['content']?.toString() ?? '';
-
     if (content.isEmpty) {
       throw Exception('Пустой ответ от модели $model');
     }
+    return content;
+  }
 
+  List<TranslatedParagraphOutput> _parseItemsResponse({
+    required String content,
+    required String model,
+    required List<String> paragraphs,
+    required String targetLanguage,
+  }) {
     final cleanJson = _extractJsonObject(content);
     final parsedContent = jsonDecode(cleanJson);
 

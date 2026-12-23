@@ -39,6 +39,7 @@ class _SettingsScreenState extends State<SettingsScreen>
   final SettingsService _settingsService = SettingsService();
   late TranslationEngineMode _engineMode;
   late TranslationStyleMode _styleMode;
+  late TranslationDepth _translationDepth;
   late bool _fallbackToOfflineOnError;
   late TextEditingController _langController;
 
@@ -143,6 +144,7 @@ class _SettingsScreenState extends State<SettingsScreen>
     WidgetsBinding.instance.addObserver(this);
     _engineMode = widget.initialSettings.engineMode;
     _styleMode = widget.initialSettings.styleMode;
+    _translationDepth = widget.initialSettings.translationDepth;
     _fallbackToOfflineOnError =
         widget.initialSettings.fallbackToOfflineOnError;
     _langController =
@@ -828,6 +830,33 @@ class _SettingsScreenState extends State<SettingsScreen>
     }
   }
 
+  static String _depthLabel(TranslationDepth depth) {
+    switch (depth) {
+      case TranslationDepth.fast:
+        return 'Быстро';
+      case TranslationDepth.balanced:
+        return 'Сбалансированно';
+      case TranslationDepth.deep:
+        return 'Глубоко';
+    }
+  }
+
+  static String _depthDescription(
+    TranslationDepth depth,
+    TranslationStyleMode style,
+  ) {
+    switch (depth) {
+      case TranslationDepth.fast:
+        return 'Один запрос на 8 абзацев, короткий контекст — минимум токенов и самая высокая скорость.';
+      case TranslationDepth.balanced:
+        return 'Один запрос на 5 абзацев с полным литературным промптом — разумный баланс качества и расхода токенов.';
+      case TranslationDepth.deep:
+        return style == TranslationStyleMode.literary
+            ? 'Два прохода на 3 абзаца: черновой перевод, затем литературная редактура с большим контекстом. Больше запросов и токенов — самый художественный результат.'
+            : 'Запросы по 3 абзаца с расширенным контекстом терминов — точнее и единообразнее, но дороже по токенам.';
+    }
+  }
+
   TranslatorSettings _buildUpdatedSettings() {
     final collected = _collectAllProviders();
     final activeFirst = collected.where((p) => p.enabled).firstOrNull ??
@@ -836,6 +865,7 @@ class _SettingsScreenState extends State<SettingsScreen>
     return TranslatorSettings(
       engineMode: _engineMode,
       styleMode: _styleMode,
+      translationDepth: _translationDepth,
       endpointUrl: activeFirst?.endpointUrl ?? _groqEndpoint,
       apiKey: activeFirst?.apiKey ?? '',
       model: activeFirst?.models.firstOrNull ?? 'llama-3.3-70b-versatile',
@@ -1242,6 +1272,60 @@ class _SettingsScreenState extends State<SettingsScreen>
                     onSelectionChanged: (set) {
                       setState(() => _styleMode = set.first);
                     },
+                  ),
+                  const SizedBox(height: 14),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'Глубина перевода',
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w600,
+                            color: Colors.white.withOpacity(0.88),
+                          ),
+                        ),
+                      ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 9,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: accent.withOpacity(0.18),
+                          borderRadius: BorderRadius.circular(99),
+                        ),
+                        child: Text(
+                          _depthLabel(_translationDepth),
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                            color: accent,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  Slider(
+                    value: _translationDepth.index.toDouble(),
+                    min: 0,
+                    max: (TranslationDepth.values.length - 1).toDouble(),
+                    divisions: TranslationDepth.values.length - 1,
+                    label: _depthLabel(_translationDepth),
+                    onChanged: (v) {
+                      setState(() {
+                        _translationDepth =
+                            TranslationDepth.values[v.round()];
+                      });
+                    },
+                  ),
+                  Text(
+                    _depthDescription(_translationDepth, _styleMode),
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      height: 1.3,
+                      color: Color(0xFFA89E93),
+                    ),
                   ),
                 ],
               ),
