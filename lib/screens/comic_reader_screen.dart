@@ -249,6 +249,10 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
   // Страницы, развороты, навигация
   // ---------------------------------------------------------------------------
 
+  void _rebuildSpreads() {
+    _spreads = _buildSpreads(_spreadActive && !_verticalMode);
+  }
+
   double _aspectOf(ComicPage page) {
     if (page.width > 0 && page.height > 0) {
       return (page.width / page.height).clamp(0.15, 4.0);
@@ -516,6 +520,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
           regionsJson: json,
           updatedAt: DateTime.now().millisecondsSinceEpoch,
         );
+        _rebuildSpreads();
         _translatingPages.remove(pageIndex);
         _pageStatus.remove(pageIndex);
         _autoFailedPages.remove(pageIndex);
@@ -591,6 +596,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
       if (!mounted) return;
       setState(() {
         _pages = pages;
+        _rebuildSpreads();
         _chapters = chapters;
         _translatingPages.clear();
         _pageStatus.clear();
@@ -618,6 +624,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
       if (idx < 0) return;
       setState(() {
         _pages[idx] = page;
+        _rebuildSpreads();
         _autoFailedPages.remove(idx);
         if (page.regions.isEmpty) {
           _noTextPages.add(idx);
@@ -725,6 +732,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     if (!mounted) return;
     setState(() {
       _pages[idx] = page.copyWith(regionsJson: '');
+      _rebuildSpreads();
       _noTextPages.remove(idx);
       _autoFailedPages.remove(idx);
     });
@@ -846,8 +854,12 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
           ]
         : _spreads;
     final viewportSize = Size(constraints.maxWidth, constraints.maxHeight);
+    final aspects = spreads
+        .map((pages) => pages.fold<double>(0, (acc, p) => acc + _aspectOf(p)))
+        .map((a) => a <= 0 ? 0.68 : a)
+        .toList();
 
-    return PhotoViewGallery.builder(
+    final gallery = PhotoViewGallery.builder(
       itemCount: spreads.length,
       pageController: _galleryController,
       backgroundDecoration: const BoxDecoration(color: _bg),
@@ -869,19 +881,7 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
           child: SizedBox(
             width: viewportSize.width,
             height: viewportSize.height,
-            child: _PageCurl(
-              controller: _galleryController!,
-              index: index,
-              rtl: _rtl,
-              enabled: !_isZoomed,
-              width: viewportSize.width,
-              aspect: spreadPages.fold<double>(
-                0,
-                (acc, p) => acc + _aspectOf(p),
-              ),
-              contentBuilder: (i) => _buildSpreadContent(spreads[i]),
-              child: _buildSpreadContent(spreadPages),
-            ),
+            child: _buildSpreadContent(spreadPages),
           ),
           childSize: viewportSize,
           minScale: PhotoViewComputedScale.contained,
@@ -899,9 +899,33 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
         );
       },
     );
+
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        gallery,
+        if (!_isZoomed)
+          Positioned.fill(
+            child: IgnorePointer(
+              child: _PageTurnOverlay(
+                controller: _galleryController!,
+                rtl: _rtl,
+                aspects: aspects,
+                count: spreads.length,
+                background: _bg,
+                contentBuilder: (i) =>
+                    _buildSpreadContent(spreads[i], registerKeys: false),
+              ),
+            ),
+          ),
+      ],
+    );
   }
 
-  Widget _buildSpreadContent(List<ComicPage> pages) {
+  Widget _buildSpreadContent(
+    List<ComicPage> pages, {
+    bool registerKeys = true,
+  }) {
     final totalAspect = pages.fold<double>(
       0,
       (acc, p) => acc + _aspectOf(p),
@@ -932,7 +956,12 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     for (final page in ordered)
-                      Expanded(child: _buildPageCanvas(page)),
+                      Expanded(
+                        child: _buildPageCanvas(
+                          page,
+                          registerKeys: registerKeys,
+                        ),
+                      ),
                   ],
                 ),
                 if (ordered.length == 2)
@@ -1026,10 +1055,11 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
     );
   }
 
-  Widget _buildPageCanvas(ComicPage page) {
+  Widget _buildPageCanvas(ComicPage page, {bool registerKeys = true}) {
     return _ComicPageCanvas(
       page: page,
       showTranslation: _translationVisible,
+      registerKeys: registerKeys,
     );
   }
 
@@ -2147,10 +2177,12 @@ class _ComicReaderScreenState extends State<ComicReaderScreen>
 class _ComicPageCanvas extends StatelessWidget {
   final ComicPage page;
   final bool showTranslation;
+  final bool registerKeys;
 
   const _ComicPageCanvas({
     required this.page,
     required this.showTranslation,
+    this.registerKeys = true,
   });
 
   @override
@@ -2185,7 +2217,7 @@ class _ComicPageCanvas extends StatelessWidget {
               ),
               if (showTranslation)
                 for (final region in regions)
-                  _buildRegionOverlay(region, w, h),
+                  _buildRegionOverlay(region, w, h, registerKeys),
             ],
           );
         },
@@ -2197,6 +2229,7 @@ class _ComicPageCanvas extends StatelessWidget {
     ComicTextRegion region,
     double w,
     double h,
+    bool registerKeys,
   ) {
     if (!region.hasTranslation) return const SizedBox.shrink();
     final left = region.left.clamp(0.0, 1.0) * w;
@@ -2215,7 +2248,7 @@ class _ComicPageCanvas extends StatelessWidget {
       height: height,
       child: IgnorePointer(
         child: Container(
-          key: GlobalObjectKey(region),
+          key: registerKeys ? GlobalObjectKey(region) : null,
           padding: EdgeInsets.symmetric(
             horizontal: width * 0.045,
             vertical: height * 0.04,
@@ -2252,62 +2285,62 @@ class _ComicPageCanvas extends StatelessWidget {
   }
 }
 
-/// 3D-перелистывание страницы комикса: лист поворачивается вокруг
-/// корешка с перспективой, изгибается (блик и тень у сгиба), а под ним
-/// видна следующая страница. В покое каждая страница показывает себя сама.
-class _PageCurl extends StatelessWidget {
+/// 3D-перелистывание страницы комикса поверх галереи (вне PageView,
+/// чтобы ClipRect страниц не обрезал анимацию). Тянем текущую страницу
+/// вбок — она гнётся вокруг корешка, приподнимается к зрителю, а под ней
+/// уже видна следующая страница. При свайпе назад предыдущая страница
+/// возвращается из-за корешка поверх текущей.
+class _PageTurnOverlay extends StatelessWidget {
   final PageController controller;
-  final int index;
   final bool rtl;
-  final bool enabled;
-  final double width;
-  final double aspect;
+  final List<double> aspects;
+  final int count;
+  final Color background;
   final Widget Function(int index) contentBuilder;
-  final Widget child;
 
-  const _PageCurl({
+  const _PageTurnOverlay({
     required this.controller,
-    required this.index,
     required this.rtl,
-    required this.enabled,
-    required this.width,
-    required this.aspect,
+    required this.aspects,
+    required this.count,
+    required this.background,
     required this.contentBuilder,
-    required this.child,
   });
+
+  Rect _spreadRect(Size viewport, double aspect) {
+    final a = aspect <= 0 ? 0.68 : aspect;
+    final w = math.min(viewport.width, viewport.height * a);
+    final h = w / a;
+    return Rect.fromLTWH(
+      (viewport.width - w) / 2,
+      (viewport.height - h) / 2,
+      w,
+      h,
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
-    if (!enabled) return child;
+    if (count < 2) return const SizedBox.shrink();
     return LayoutBuilder(
       builder: (context, constraints) {
-        final viewportW = constraints.maxWidth;
-        final viewportH = constraints.maxHeight;
+        final viewport = Size(constraints.maxWidth, constraints.maxHeight);
         return AnimatedBuilder(
           animation: controller,
-          child: child,
-          builder: (context, child) {
-            if (!controller.hasClients) return child!;
+          builder: (context, _) {
+            if (!controller.hasClients) return const SizedBox.shrink();
             final page = controller.page;
-            if (page == null) return child!;
+            if (page == null) return const SizedBox.shrink();
             final base = page.floor();
             final frac = (page - base).clamp(0.0, 1.0);
-            if (frac < 0.0008 || frac > 0.9992) return child!;
-            if (index == base) {
-              // Текущая страница на время перелистывания рисуется
-              // внутри композита следующей страницы — не дублируем.
+            if (frac < 0.0008 || frac > 0.9992) {
               return const SizedBox.shrink();
             }
-            if (index != base + 1) return child!;
+            final sheetIndex = base.clamp(0, count - 1);
+            final bgIndex = math.min(base + 1, count - 1);
 
-            final delta = index - page;
-            final pinDx = rtl ? delta * width : -delta * width;
-
-            final spreadAspect = aspect <= 0 ? 0.68 : aspect;
-            final spreadW = math.min(viewportW, viewportH * spreadAspect);
-            final spreadH = spreadW / spreadAspect;
-            final left = (viewportW - spreadW) / 2;
-            final top = (viewportH - spreadH) / 2;
+            final sheetRect = _spreadRect(viewport, aspects[sheetIndex]);
+            final bgRect = _spreadRect(viewport, aspects[bgIndex]);
 
             final angle = math.pi * frac * (rtl ? -1 : 1);
             final crease = math.sin(frac * math.pi);
@@ -2317,7 +2350,7 @@ class _PageCurl extends StatelessWidget {
             final far =
                 rtl ? Alignment.centerLeft : Alignment.centerRight;
 
-            final sheetContent = contentBuilder(base);
+            final sheetContent = contentBuilder(sheetIndex);
             final Widget sheetFace = frontVisible
                 ? sheetContent
                 : Container(
@@ -2338,35 +2371,34 @@ class _PageCurl extends StatelessWidget {
               ..translate(0.0, -8.0 * crease)
               ..rotateY(angle);
 
-            return Transform.translate(
-              offset: Offset(pinDx, 0),
+            return ColoredBox(
+              color: background,
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  child!,
-                  // Тень листа на странице под ним.
+                  Positioned.fill(child: contentBuilder(bgIndex)),
                   if (crease > 0.001)
-                    IgnorePointer(
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: hinge,
-                            end: far,
-                            stops: const [0.0, 0.45, 1.0],
-                            colors: [
-                              Colors.black.withOpacity(0.5 * crease),
-                              Colors.black.withOpacity(0.22 * crease),
-                              Colors.transparent,
-                            ],
+                    Positioned.fromRect(
+                      rect: bgRect,
+                      child: IgnorePointer(
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: hinge,
+                              end: far,
+                              stops: const [0.0, 0.45, 1.0],
+                              colors: [
+                                Colors.black.withOpacity(0.5 * crease),
+                                Colors.black.withOpacity(0.22 * crease),
+                                Colors.transparent,
+                              ],
+                            ),
                           ),
                         ),
                       ),
                     ),
-                  Positioned(
-                    left: left,
-                    top: top,
-                    width: spreadW,
-                    height: spreadH,
+                  Positioned.fromRect(
+                    rect: sheetRect,
                     child: Transform(
                       alignment: hinge,
                       transform: matrix,

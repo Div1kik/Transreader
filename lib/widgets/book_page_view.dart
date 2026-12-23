@@ -359,10 +359,70 @@ class _BookPageViewState extends State<BookPageView>
     double usedHeight =
         measureTextHeight(widget.chapterTitle, headerStyle) + 18.0;
 
+    void flushPage() {
+      result.add(
+        BookPageSlice(
+          chapterHeader: pendingHeader,
+          items: List<ParagraphItem>.from(currentItems),
+        ),
+      );
+      pendingHeader = null;
+      currentItems = [];
+      usedHeight = 0.0;
+    }
+
+    ParagraphItem partOf(ParagraphItem p, String text) {
+      return ParagraphItem(
+        id: p.id,
+        bookId: p.bookId,
+        chapterIndex: p.chapterIndex,
+        orderIndex: p.orderIndex,
+        sourceText: text,
+        translatedText: null,
+        wordAlignMap: p.wordAlignMap,
+      );
+    }
+
+    String cutToFit(String raw, TextStyle style, double maxTextHeight) {
+      if (maxTextHeight <= 0) return '';
+      if (measureTextHeight(_formatParagraphText(raw), style) <=
+          maxTextHeight) {
+        return raw;
+      }
+      var lo = 1;
+      var hi = raw.length;
+      var best = 0;
+      while (lo <= hi) {
+        final mid = (lo + hi) ~/ 2;
+        final h = measureTextHeight(
+          _formatParagraphText(raw.substring(0, mid)),
+          style,
+        );
+        if (h <= maxTextHeight) {
+          best = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      if (best <= 0) return '';
+      var cut = best;
+      // Не разрываем слово посередине.
+      while (cut > 0 &&
+          cut < raw.length &&
+          raw[cut - 1].trim().isNotEmpty &&
+          raw[cut].trim().isNotEmpty) {
+        cut--;
+      }
+      if (cut <= 0) cut = best;
+      return raw.substring(0, cut).trimRight();
+    }
+
     for (final p in widget.paragraphs) {
+      final originalOnly = widget.appearance.isOriginalOnly;
       double itemHeight = 12.0;
 
-      if (widget.appearance.isOriginalOnly) {
+      if (originalOnly) {
         itemHeight +=
             measureTextHeight(_formatParagraphText(p.sourceText), mainStyle);
       } else if (p.isTranslated) {
@@ -379,21 +439,71 @@ class _BookPageViewState extends State<BookPageView>
                 30.0;
       }
 
-      if (usedHeight + itemHeight > availableHeight &&
-          currentItems.isNotEmpty) {
-        result.add(
-          BookPageSlice(
-            chapterHeader: pendingHeader,
-            items: List<ParagraphItem>.from(currentItems),
-          ),
-        );
-        pendingHeader = null;
-        currentItems = [];
-        usedHeight = 0.0;
+      if (!originalOnly) {
+        if (usedHeight + itemHeight > availableHeight &&
+            currentItems.isNotEmpty) {
+          flushPage();
+        }
+        currentItems.add(p);
+        usedHeight += itemHeight;
+        continue;
       }
 
-      currentItems.add(p);
-      usedHeight += itemHeight;
+      // Оригинальный текст: разрешаем разрывать длинный абзац между
+      // страницами, чтобы не оставлять пустое место внизу страницы.
+      var remainingText = p.sourceText.trim();
+      if (remainingText.isEmpty) {
+        if (usedHeight + itemHeight > availableHeight &&
+            currentItems.isNotEmpty) {
+          flushPage();
+        }
+        currentItems.add(p);
+        usedHeight += itemHeight;
+        continue;
+      }
+
+      final lineH = measureTextHeight('Аа', mainStyle);
+      var first = true;
+      while (remainingText.isNotEmpty) {
+        final need = 12.0 +
+            measureTextHeight(
+              _formatParagraphText(remainingText),
+              mainStyle,
+            );
+        if (usedHeight + need <= availableHeight) {
+          currentItems.add(first ? p : partOf(p, remainingText));
+          usedHeight += need;
+          break;
+        }
+        final room = availableHeight - usedHeight - 12.0;
+        if (room < lineH * 1.8 && currentItems.isNotEmpty) {
+          flushPage();
+          continue;
+        }
+        final targetRoom =
+            room >= lineH * 1.8 ? room : (availableHeight - 12.0);
+        final cut = cutToFit(remainingText, mainStyle, targetRoom);
+        if (cut.length >= remainingText.length) {
+          // Влезает целиком на пустой странице (например, одна строка).
+          currentItems.add(first ? p : partOf(p, remainingText));
+          usedHeight += need;
+          break;
+        }
+        if (cut.isEmpty) {
+          if (currentItems.isNotEmpty) {
+            flushPage();
+            continue;
+          }
+          // Даже первое слово не влезает: оставляем абзац как есть.
+          currentItems.add(first ? p : partOf(p, remainingText));
+          usedHeight += need;
+          break;
+        }
+        currentItems.add(partOf(p, cut));
+        remainingText = remainingText.substring(cut.length).trimLeft();
+        first = false;
+        flushPage();
+      }
     }
 
     if (currentItems.isNotEmpty || result.isEmpty) {
