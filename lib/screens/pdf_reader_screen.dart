@@ -1,6 +1,5 @@
-import 'dart:typed_data';
-
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:photo_view/photo_view.dart';
@@ -21,7 +20,8 @@ class PdfReaderScreen extends StatefulWidget {
   State<PdfReaderScreen> createState() => _PdfReaderScreenState();
 }
 
-class _PdfReaderScreenState extends State<PdfReaderScreen> {
+class _PdfReaderScreenState extends State<PdfReaderScreen>
+    with WidgetsBindingObserver {
   static const _bg = Color(0xFF0B0A09);
   static const _text = Color(0xFFF3ECE4);
   static const _muted = Color(0xFFA89E93);
@@ -33,6 +33,7 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
   String? _error;
   int _pageCount = 0;
   int _currentPage = 0;
+  bool _showControls = true;
 
   // Небольшой кэш отрендеренных страниц (байты PNG).
   final Map<int, Uint8List> _cache = {};
@@ -41,15 +42,37 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _controller = PageController();
     _init();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _controller?.dispose();
     _document?.close();
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && !_showControls) {
+      _applySystemBars(visible: false);
+    }
+  }
+
+  void _applySystemBars({required bool visible}) {
+    SystemChrome.setEnabledSystemUIMode(
+      visible ? SystemUiMode.edgeToEdge : SystemUiMode.immersiveSticky,
+    );
+  }
+
+  void _toggleControls() {
+    final show = !_showControls;
+    setState(() => _showControls = show);
+    _applySystemBars(visible: show);
   }
 
   Future<void> _init() async {
@@ -142,7 +165,9 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: _bg,
-      appBar: AppBar(
+      appBar: !_showControls
+          ? null
+          : AppBar(
         backgroundColor: _bg,
         foregroundColor: _text,
         elevation: 0,
@@ -165,7 +190,14 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
             ),
         ],
       ),
-      body: _loading
+      body: Padding(
+        padding: _showControls
+            ? EdgeInsets.zero
+            : EdgeInsets.only(
+                top: MediaQuery.viewPaddingOf(context).top,
+                bottom: MediaQuery.viewPaddingOf(context).bottom,
+              ),
+        child: _loading
           ? const Center(child: CircularProgressIndicator(color: _accent))
           : _error != null
               ? Center(
@@ -206,11 +238,14 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
                           minScale: PhotoViewComputedScale.contained,
                           initialScale: PhotoViewComputedScale.contained,
                           maxScale: PhotoViewComputedScale.covered * 4.0,
+                          onTapUp: (context, details, value) =>
+                              _toggleControls(),
                         );
                       },
                     );
                   },
                 ),
+      ),
     );
   }
 }

@@ -655,11 +655,19 @@ class _ReaderScreenState extends State<ReaderScreen>
     WidgetsBinding.instance.addPostFrameCallback((_) => tryJump());
   }
 
+  void _applySystemBars({required bool visible}) {
+    SystemChrome.setEnabledSystemUIMode(
+      visible ? SystemUiMode.edgeToEdge : SystemUiMode.immersiveSticky,
+    );
+  }
+
   void _toggleFullscreenControls() {
     if (_appearance.pageMode == ReaderPageMode.scroll) {
       _captureScrollAnchor();
     }
-    setState(() => _showControls = !_showControls);
+    final show = !_showControls;
+    setState(() => _showControls = show);
+    _applySystemBars(visible: show);
   }
 
   void _scrollByFraction(double fraction) {
@@ -3993,6 +4001,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     if (state == AppLifecycleState.resumed) {
       _isReadingSessionActive = true;
       _lastReadingTick = DateTime.now();
+      if (!_showControls) _applySystemBars(visible: false);
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.inactive ||
         state == AppLifecycleState.detached) {
@@ -4064,6 +4073,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     _scrollController.dispose();
     _chaptersAheadController.dispose();
     _keyboardFocusNode.dispose();
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     super.dispose();
   }
 
@@ -4104,7 +4114,9 @@ class _ReaderScreenState extends State<ReaderScreen>
         ),
         child: Scaffold(
           backgroundColor: palette.background,
-          appBar: AppBar(
+          appBar: !_showControls
+              ? null
+              : AppBar(
             backgroundColor: palette.surface,
             foregroundColor: palette.text,
             elevation: 0,
@@ -4187,7 +4199,14 @@ class _ReaderScreenState extends State<ReaderScreen>
           ),
           body: Stack(
             children: [
-              Column(
+              Padding(
+                padding: _showControls
+                    ? EdgeInsets.zero
+                    : EdgeInsets.only(
+                        top: MediaQuery.viewPaddingOf(context).top,
+                        bottom: MediaQuery.viewPaddingOf(context).bottom,
+                      ),
+                child: Column(
                 children: [
                   if (_showControls) ...[
                     StreamBuilder<TranslationProgress>(
@@ -4594,8 +4613,10 @@ class _ReaderScreenState extends State<ReaderScreen>
                               ),
                   ),
                 ],
+                ),
               ),
-              if (_appearance.pageMode == ReaderPageMode.scroll &&
+              if (_showControls &&
+                  _appearance.pageMode == ReaderPageMode.scroll &&
                   !_loadingChapter)
                 Positioned(
                   left: 0,
@@ -4650,7 +4671,7 @@ class _ReaderScreenState extends State<ReaderScreen>
                     ),
                   ),
                 ),
-              if (_autoScrollEnabled)
+              if (_autoScrollEnabled && _showControls)
                 Positioned(
                   right: 12,
                   bottom: 16,
@@ -4698,7 +4719,7 @@ class _ReaderScreenState extends State<ReaderScreen>
                     ),
                   ),
                 ),
-              if (_ttsPlaying || _ttsCurrentUnit != null)
+              if ((_ttsPlaying || _ttsCurrentUnit != null) && _showControls)
                 _buildTtsBar(palette),
               if (_showBrightnessHud)
                 Center(
@@ -4836,7 +4857,7 @@ class _ReaderScreenState extends State<ReaderScreen>
               _appearance.horizontalMargin,
               18,
               _appearance.horizontalMargin,
-              72,
+              _showControls ? 72 : 32,
             ),
             itemCount: _scrollEntries.length,
             itemBuilder: (context, index) {
